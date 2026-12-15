@@ -55,16 +55,51 @@ pub struct SessionKeys {
     pub recv_nonce: [u8; 4],
 }
 
+impl SessionKeys {
+    /// Build keys from a 40-byte helper blob as `send || recv || send_nonce || recv_nonce`.
+    pub fn from_helper_blob(bytes: &[u8; 40]) -> Self {
+        let mut send_key = [0u8; 16];
+        let mut recv_key = [0u8; 16];
+        let mut send_nonce = [0u8; 4];
+        let mut recv_nonce = [0u8; 4];
+        send_key.copy_from_slice(&bytes[0..16]);
+        recv_key.copy_from_slice(&bytes[16..32]);
+        send_nonce.copy_from_slice(&bytes[32..36]);
+        recv_nonce.copy_from_slice(&bytes[36..40]);
+        Self {
+            send_key,
+            recv_key,
+            send_nonce,
+            recv_nonce,
+        }
+    }
+
+    /// Swap send/recv halves. One public pairing layout reads the first
+    /// 16 key bytes and the nonce at offset 32 as the PC receive material.
+    pub fn swapped_receive_layout(&self) -> Self {
+        Self {
+            send_key: self.recv_key,
+            recv_key: self.send_key,
+            send_nonce: self.recv_nonce,
+            recv_nonce: self.send_nonce,
+        }
+    }
+}
+
 /// A source of Data Transfer session keys for one connection.
 ///
 /// The console side of this contract is a Velocity-owned key helper. Velocity
 /// does not call an upstream oracle.
 pub trait KeySource: Send {
     /// Derive the listener's session keys from the handshake values.
+    ///
+    /// `stop` becomes true when the pairing popup closes. Long waits, such as
+    /// a Velocity API poll, should return once that flag is set.
     fn derive(
         &self,
         client_value: &[u8; 16],
         server_value: &[u8; 16],
+        stop: &AtomicBool,
     ) -> Result<SessionKeys, String>;
     /// A short label for status text and logs.
     fn label(&self) -> String;
@@ -85,16 +120,20 @@ pub fn client_value(frame: &[u8; HANDSHAKE_SIZE]) -> [u8; 16] {
 }
 
 /// Parsed Data Transfer command header.
+///
+/// Wire layout is little-endian `cmd u8`, `sub u8`, `version u16`, `result u32`,
+/// `body_size u64`. Requests send `result = 0`. Responses put the command result
+/// in that same field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandHeader {
     pub cmd: u8,
     pub sub: u8,
     pub version: u16,
-    pub flags: u32,
+    pub result: u32,
     pub size: u64,
 }
 
-/// Parse the 16-byte little-endian command header (`<BBHIQ>`).
+/// Parse the 16-byte little-endian command header.
 pub fn parse_command_header(bytes: &[u8]) -> Result<CommandHeader, String> {
     if bytes.len() != COMMAND_HEADER_SIZE {
         return Err("The Data Transfer command header was the wrong length.".into());
@@ -103,11 +142,22 @@ pub fn parse_command_header(bytes: &[u8]) -> Result<CommandHeader, String> {
         cmd: bytes[0],
         sub: bytes[1],
         version: u16::from_le_bytes([bytes[2], bytes[3]]),
-        flags: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        result: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
         size: u64::from_le_bytes([
             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
         ]),
     })
+}
+
+/// Pack a 16-byte command header.
+pub fn pack_command_header(header: &CommandHeader) -> [u8; COMMAND_HEADER_SIZE] {
+    let mut bytes = [0u8; COMMAND_HEADER_SIZE];
+    bytes[0] = header.cmd;
+    bytes[1] = header.sub;
+    bytes[2..4].copy_from_slice(&header.version.to_le_bytes());
+    bytes[4..8].copy_from_slice(&header.result.to_le_bytes());
+    bytes[8..16].copy_from_slice(&header.size.to_le_bytes());
+    bytes
 }
 
 /// Build the 12-byte GCM nonce for one record: a 4-byte prefix and a
@@ -174,17 +224,40 @@ pub fn decode_record(keys: &SessionKeys, seq: u64, wire: &[u8]) -> Result<Vec<u8
     unpad(&padded)
 }
 
-/// Encrypt one full wire record. Used by tests and a future response path.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Encrypt one full wire record with the receive key.
+///
+/// Pairing tests and listener-side fixtures use this. Client sends use
+/// [`encode_send_record`].
 pub fn encode_record(keys: &SessionKeys, seq: u64, plaintext: &[u8]) -> Vec<u8> {
+    encode_record_with(keys.recv_key, keys.recv_nonce, seq, plaintext)
+}
+
+/// Encrypt one full wire record with the send key for an outbound client frame.
+pub fn encode_send_record(keys: &SessionKeys, seq: u64, plaintext: &[u8]) -> Vec<u8> {
+    encode_record_with(keys.send_key, keys.send_nonce, seq, plaintext)
+}
+
+fn encode_record_with(key: [u8; 16], nonce_prefix: [u8; 4], seq: u64, plaintext: &[u8]) -> Vec<u8> {
     let padded = pad(plaintext);
     let header = record_header(seq, padded.len() as u64);
-    let nonce = record_nonce(&keys.recv_nonce, seq);
-    let encrypted = gcm::encrypt(&keys.recv_key, &nonce, &header, &padded);
+    let nonce = record_nonce(&nonce_prefix, seq);
+    let encrypted = gcm::encrypt(&key, &nonce, &header, &padded);
     let mut wire = Vec::with_capacity(RECORD_HEADER_SIZE + encrypted.len());
     wire.extend_from_slice(&header);
     wire.extend_from_slice(&encrypted);
     wire
+}
+
+/// Largest plaintext body chunk sent in one encrypted record after the header.
+pub const BODY_CHUNK_SIZE: usize = 0x0020_0000;
+
+/// Read one full wire record from the stream.
+pub fn read_wire_record<R: Read>(
+    stream: &mut R,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    read_record(stream, stop, deadline)
 }
 
 /// Decode the pairing identifier from a sequence of record ciphertexts.
@@ -234,10 +307,35 @@ pub fn prefix_to_hex(prefix: &[u8; PREFIX_SIZE]) -> String {
     prefix.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Bytes already read from the PS5, followed by the live TCP stream.
+pub struct PrefixedReader<'a, R: Read> {
+    prefix: std::io::Cursor<Vec<u8>>,
+    inner: &'a mut R,
+}
+
+impl<'a, R: Read> PrefixedReader<'a, R> {
+    pub fn new(prefix: Vec<u8>, inner: &'a mut R) -> Self {
+        Self {
+            prefix: std::io::Cursor::new(prefix),
+            inner,
+        }
+    }
+}
+
+impl<R: Read> Read for PrefixedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let from_prefix = self.prefix.read(buf)?;
+        if from_prefix > 0 {
+            return Ok(from_prefix);
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// Read one full wire record from the stream: the 24-byte header, then the
 /// `size + 16` bytes of ciphertext and tag the header declares.
-fn read_record(
-    stream: &mut TcpStream,
+fn read_record<R: Read>(
+    stream: &mut R,
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Result<Vec<u8>, String> {
@@ -255,8 +353,8 @@ fn read_record(
 
 /// Read and decode the pairing identifier from a connected Data Transfer
 /// stream, using keys from the given source.
-pub fn capture_pairing_identifier(
-    stream: &mut TcpStream,
+pub fn capture_pairing_identifier<R: Read>(
+    stream: &mut R,
     keys: &SessionKeys,
     stop: &AtomicBool,
     wait: Duration,
@@ -277,8 +375,18 @@ pub fn capture_pairing_identifier(
         if let Ok(prefix) = decode_pairing_identifier(keys, &records) {
             return Ok(prefix);
         }
+        let swapped = keys.swapped_receive_layout();
+        if let Ok(prefix) = decode_pairing_identifier(&swapped, &records) {
+            return Ok(prefix);
+        }
     }
-    decode_pairing_identifier(keys, &records)
+    match decode_pairing_identifier(keys, &records) {
+        Ok(prefix) => Ok(prefix),
+        Err(first) => {
+            let swapped = keys.swapped_receive_layout();
+            decode_pairing_identifier(&swapped, &records).map_err(|_| first)
+        }
+    }
 }
 
 const CLOSED_MESSAGE: &str = "The PS5 closed the pairing connection.";
@@ -286,8 +394,8 @@ const CLOSED_MESSAGE: &str = "The PS5 closed the pairing connection.";
 /// Read exactly `buf.len()` bytes, honoring a stop flag and a deadline.
 ///
 /// The stream must already use short read timeouts so a cancel can interrupt.
-pub(crate) fn read_exact_until(
-    stream: &mut TcpStream,
+pub(crate) fn read_exact_until<R: Read>(
+    stream: &mut R,
     buf: &mut [u8],
     stop: &AtomicBool,
     deadline: Instant,
@@ -336,7 +444,11 @@ impl KeySource for VelocityKeyHelper {
         &self,
         client_value: &[u8; 16],
         server_value: &[u8; 16],
+        stop: &AtomicBool,
     ) -> Result<SessionKeys, String> {
+        if stop.load(Ordering::SeqCst) {
+            return Err("Pairing cancelled.".into());
+        }
         let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)
             .map_err(|err| format!("Velocity could not reach the key helper. {err}"))?;
         stream
@@ -363,20 +475,9 @@ impl KeySource for VelocityKeyHelper {
         if response[4] != 0 {
             return Err("The key helper could not derive session keys.".into());
         }
-        let mut send_key = [0u8; 16];
-        let mut recv_key = [0u8; 16];
-        let mut send_nonce = [0u8; 4];
-        let mut recv_nonce = [0u8; 4];
-        send_key.copy_from_slice(&response[5..21]);
-        recv_key.copy_from_slice(&response[21..37]);
-        send_nonce.copy_from_slice(&response[37..41]);
-        recv_nonce.copy_from_slice(&response[41..45]);
-        Ok(SessionKeys {
-            send_key,
-            recv_key,
-            send_nonce,
-            recv_nonce,
-        })
+        let mut blob = [0u8; 40];
+        blob.copy_from_slice(&response[5..45]);
+        Ok(SessionKeys::from_helper_blob(&blob))
     }
 
     fn label(&self) -> String {

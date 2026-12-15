@@ -62,7 +62,7 @@ function pairSteps(console: ConsoleRecord): PairStep[] {
   steps.push({
     id: 'wait',
     title: 'Select Velocity Pairing',
-    body: 'Select Velocity Pairing when it appears. After the console connects, this window waits for a velocity-engine worker to answer through the Velocity API. Keep it open while pairing completes. The PS5 may say it cannot transfer data. That can happen during pairing.',
+    body: 'Select Velocity Pairing when it appears. After the console connects, keep this window open until pairing finishes. The PS5 may say it cannot transfer data. That can happen during pairing.',
     wait: true,
   })
   steps.push({
@@ -183,8 +183,8 @@ export function PairWizard({
                 <span>{network?.connected ? 'Connected' : 'Waiting'}</span>
                 Console connection
               </li>
-              <li className={network?.paired ? 'is-done' : 'is-waiting'}>
-                <span>{network?.paired ? 'Ready' : 'Waiting'}</span>
+              <li className={network?.apiReady || network?.paired ? 'is-done' : 'is-waiting'}>
+                <span>{network?.apiReady || network?.paired ? 'Ready' : 'Waiting'}</span>
                 Velocity API
               </li>
               <li className={network?.paired ? 'is-done' : 'is-waiting'}>

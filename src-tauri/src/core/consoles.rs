@@ -414,6 +414,18 @@ pub fn save_pairing_identifier(
         .ok_or_else(|| CoreError::InvalidConsole("The paired console could not be saved.".into()))
 }
 
+/// Read the saved Data Transfer approval prefix for a console, if present.
+pub fn approval_prefix(conn: &Connection, id: &str) -> Result<Option<String>, CoreError> {
+    let prefix: Option<String> = conn
+        .query_row(
+            "SELECT approval_prefix FROM consoles WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(prefix.filter(|value| !value.is_empty()))
+}
+
 pub fn unpair_playstation(conn: &Connection, id: &str) -> Result<ConsoleRecord, CoreError> {
     let current = get(conn, id)?.ok_or_else(|| {
         CoreError::InvalidConsole("That console is not in the local registry.".into())

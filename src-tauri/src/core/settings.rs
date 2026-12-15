@@ -25,15 +25,10 @@ pub struct DesktopSettings {
     pub pairing_key_helper: Option<String>,
     #[serde(default)]
     pub pairing_api_url: Option<String>,
-    /// Write-only. The status reply reports whether a token is saved.
-    #[serde(default, skip_serializing)]
-    pub pairing_api_token: Option<String>,
-    #[serde(default)]
-    pub pairing_api_token_set: bool,
 }
 
 pub fn load(conn: &Connection) -> Result<DesktopSettings, CoreError> {
-    let token = get(conn, PAIRING_API_TOKEN)?;
+    clear(conn, PAIRING_API_TOKEN)?;
     Ok(DesktopSettings {
         library_path: get(conn, LIBRARY_PATH)?,
         backup_path: get(conn, BACKUP_PATH)?,
@@ -43,8 +38,6 @@ pub fn load(conn: &Connection) -> Result<DesktopSettings, CoreError> {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| DEFAULT_PAIRING_API_URL.into()),
         ),
-        pairing_api_token: None,
-        pairing_api_token_set: token.as_ref().is_some_and(|value| !value.is_empty()),
     })
 }
 
@@ -52,10 +45,6 @@ pub fn pairing_api_url(conn: &Connection) -> Result<String, CoreError> {
     Ok(get(conn, PAIRING_API_URL)?
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_PAIRING_API_URL.into()))
-}
-
-pub fn pairing_api_token(conn: &Connection) -> Result<Option<String>, CoreError> {
-    Ok(get(conn, PAIRING_API_TOKEN)?.filter(|value| !value.is_empty()))
 }
 
 /// The saved Velocity key helper address, when one is set and still valid.
@@ -99,23 +88,6 @@ pub fn parse_pairing_api_url(input: &str) -> Result<String, CoreError> {
     Ok(value)
 }
 
-fn parse_pairing_api_token(input: &str) -> Result<String, CoreError> {
-    let value = input.trim();
-    if value.len() < 8 || value.len() >= 80 {
-        return Err(CoreError::InvalidSetting(
-            "The pairing API token is not valid.".into(),
-        ));
-    }
-    if !value.bytes().all(|ch| {
-        ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'~' | b'+' | b'/')
-    }) {
-        return Err(CoreError::InvalidSetting(
-            "The pairing API token is not valid.".into(),
-        ));
-    }
-    Ok(value.to_string())
-}
-
 pub fn update(conn: &Connection, incoming: DesktopSettings) -> Result<DesktopSettings, CoreError> {
     match incoming.library_path.as_deref() {
         Some(path) if path.trim().is_empty() => clear(conn, LIBRARY_PATH)?,
@@ -152,12 +124,6 @@ pub fn update(conn: &Connection, incoming: DesktopSettings) -> Result<DesktopSet
         None => {}
     }
 
-    match incoming.pairing_api_token.as_deref() {
-        Some(value) if value.trim().is_empty() => clear(conn, PAIRING_API_TOKEN)?,
-        Some(value) => set(conn, PAIRING_API_TOKEN, &parse_pairing_api_token(value)?)?,
-        None => {}
-    }
-
     load(conn)
 }
 
@@ -186,4 +152,31 @@ fn set(conn: &Connection, key: &str, value: &str) -> Result<(), CoreError> {
 fn clear(conn: &Connection, key: &str) -> Result<(), CoreError> {
     conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::db;
+
+    fn memory() -> Connection {
+        let conn = Connection::open_in_memory().expect("open sqlite");
+        db::migrate(&conn).expect("migrate");
+        conn
+    }
+
+    #[test]
+    fn load_drops_a_saved_pairing_token() {
+        let conn = memory();
+        set(&conn, PAIRING_API_TOKEN, "pairing-ui-check").expect("store old token");
+        let loaded = load(&conn).expect("reload");
+        assert_eq!(
+            loaded.pairing_api_url.as_deref(),
+            Some(DEFAULT_PAIRING_API_URL)
+        );
+        assert!(get(&conn, PAIRING_API_TOKEN).expect("read token").is_none());
+        let encoded = serde_json::to_string(&loaded).expect("serialize settings");
+        assert!(!encoded.contains("pairing-ui-check"));
+        assert!(!encoded.contains("pairingApiToken"));
+    }
 }

@@ -7,7 +7,6 @@ export function SettingsPage() {
   const [busy, setBusy] = useState<'library' | 'backup' | 'api' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [apiUrl, setApiUrl] = useState<string | null>(null)
-  const [apiToken, setApiToken] = useState('')
 
   const apiUrlValue = apiUrl ?? status?.settings.pairingApiUrl ?? 'https://api.vty.dev'
 
@@ -47,30 +46,8 @@ export function SettingsPage() {
         libraryPath: status?.settings.libraryPath ?? null,
         backupPath: status?.settings.backupPath ?? null,
         pairingApiUrl: apiUrlValue.trim(),
-        pairingApiToken: apiToken.trim() ? apiToken.trim() : undefined,
       })
       setApiUrl(null)
-      setApiToken('')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  async function clearApiToken() {
-    if (!runtime) {
-      return
-    }
-    setBusy('api')
-    setError(null)
-    try {
-      await saveSettings({
-        libraryPath: status?.settings.libraryPath ?? null,
-        backupPath: status?.settings.backupPath ?? null,
-        pairingApiToken: '',
-      })
-      setApiToken('')
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -115,10 +92,8 @@ export function SettingsPage() {
       <section className="panel">
         <h2>Pairing API</h2>
         <p className="muted">
-          Pairing sends the handshake to the Velocity API. A velocity-engine
-          worker for that PlayStation claims the job and returns the session
-          keys. Save the API submit token here. The token stays on this
-          computer and is not shown again.
+          Pairing sends the handshake to the Velocity API and waits for session
+          keys. No token is saved on this computer.
         </p>
         <form className="field" onSubmit={(event) => void saveApi(event)}>
           <label htmlFor="pairing-api-url">API URL</label>
@@ -129,31 +104,9 @@ export function SettingsPage() {
             disabled={!runtime || busy !== null}
             onChange={(event) => setApiUrl(event.target.value)}
           />
-          <label htmlFor="pairing-api-token">Submit token</label>
-          <input
-            id="pairing-api-token"
-            type="password"
-            autoComplete="off"
-            placeholder={
-              status?.settings.pairingApiTokenSet
-                ? 'Token saved'
-                : 'Paste the submit token'
-            }
-            value={apiToken}
-            disabled={!runtime || busy !== null}
-            onChange={(event) => setApiToken(event.target.value)}
-          />
           <div className="row-actions">
             <button className="btn" type="submit" disabled={!runtime || busy !== null}>
               {busy === 'api' ? 'Saving…' : 'Save API settings'}
-            </button>
-            <button
-              className="btn"
-              type="button"
-              disabled={!runtime || busy !== null || !status?.settings.pairingApiTokenSet}
-              onClick={() => void clearApiToken()}
-            >
-              Clear token
             </button>
           </div>
         </form>

@@ -12,23 +12,32 @@ dist
 dist-ssr
 *.local
 
+# Secrets and local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+credentials.json
+*credentials*
+*secret*
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
 .idea
 .DS_Store
-._*
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
 
-# Rust / Tauri
-src-tauri/target/
-src-tauri/gen/schemas
-
-# Env / secrets
-.env
-.env.*
-!.env.example
+# macOS AppleDouble files from network copies
+._*

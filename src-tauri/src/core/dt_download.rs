@@ -1,0 +1,847 @@
+//! Velocity-owned Data Transfer download (backup-all).
+//!
+//! Public stage sequence: `0x91` approval, `0xA0` prepare, `0xB2` metadata and
+//! entries, GFP5 receive, `0x94` disconnect. Clean-room Velocity code. Does not
+//! copy another project's source.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::dt_session::{
+    COMMAND_PORT, DATA_PORT, DtChannel, firmware_body_value, protocol_version_for_firmware,
+};
+use super::pairing_dt::{KeySource, POWER_BODY_SIZE, PREFIX_SIZE};
+use super::playstation;
+
+pub const CMD_POWER: u8 = 0x91;
+pub const CMD_PREPARE: u8 = 0xa0;
+pub const CMD_TRANSFER: u8 = 0xb2;
+pub const CMD_DISCONNECT: u8 = 0x94;
+
+const RESULT_BUSY: u32 = 0x23;
+const RESULT_POWER_WAIT: u32 = 33;
+const PREPARE_VALUE: u64 = 11;
+const PREPARE_DEADLINE: Duration = Duration::from_secs(120);
+const POWER_DEADLINE: Duration = Duration::from_secs(120);
+const COMMAND_CONNECT_WAIT: Duration = Duration::from_secs(60);
+const DATA_CONNECT_WAIT: Duration = Duration::from_secs(120);
+
+/// GFP5 magic as little-endian `GFP5`.
+pub const GFP5_MAGIC: u32 = 0x3550_4647;
+pub const GFP5_HEADER_SIZE: usize = 1304;
+
+#[derive(Debug, Clone)]
+pub struct DownloadTarget {
+    pub address: String,
+    pub host_id: Option<String>,
+    pub firmware: Option<String>,
+    pub approval_prefix_hex: String,
+    pub hardware_id: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileManifest {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub gfp5_header_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryManifest {
+    pub entry_id: u32,
+    pub files: Vec<FileManifest>,
+    pub final_header_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootManifest {
+    pub console_id: String,
+    pub address: String,
+    pub created_at: String,
+    pub entry_ids: Vec<u32>,
+    pub entries: Vec<EntryManifest>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Gfp5Header {
+    pub file_id: u32,
+    pub size: u64,
+    pub is_final: bool,
+    pub path: String,
+    pub raw: Vec<u8>,
+}
+
+pub fn parse_gfp5(raw: &[u8]) -> Result<Gfp5Header, String> {
+    if raw.len() != GFP5_HEADER_SIZE {
+        return Err("A GFP5 header was the wrong length.".into());
+    }
+    let magic = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    if magic != GFP5_MAGIC {
+        return Err("A GFP5 header had the wrong magic.".into());
+    }
+    let file_id = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    let size = u64::from_le_bytes(raw[0xf0..0xf8].try_into().unwrap());
+    let is_final = raw[274] != 0;
+    let path_bytes = &raw[276..1300];
+    let end = path_bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(path_bytes.len());
+    let path = String::from_utf8_lossy(&path_bytes[..end]).into_owned();
+    Ok(Gfp5Header {
+        file_id,
+        size,
+        is_final,
+        path,
+        raw: raw.to_vec(),
+    })
+}
+
+pub fn build_gfp5(file_id: u32, size: u64, path: &str, is_final: bool) -> Result<Vec<u8>, String> {
+    let path_bytes = path.as_bytes();
+    if path_bytes.len() > 1024 {
+        return Err("A GFP5 path was too long.".into());
+    }
+    let mut out = vec![0u8; GFP5_HEADER_SIZE];
+    out[0..4].copy_from_slice(&GFP5_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&file_id.to_le_bytes());
+    out[0x20..0x28].copy_from_slice(&size.to_le_bytes());
+    out[0xf0..0xf8].copy_from_slice(&size.to_le_bytes());
+    out[0x110..0x112].copy_from_slice(&0x8180u16.to_le_bytes());
+    if is_final {
+        out[274] = 1;
+    }
+    out[276..276 + path_bytes.len()].copy_from_slice(path_bytes);
+    Ok(out)
+}
+
+/// Observed public Data Transfer client fields in the 88-byte `0x91` body.
+/// These are interop constants from documented client captures, rewritten as
+/// Velocity field names. They are not a copied binary template.
+const POWER_BODY_TYPE: u32 = 0x012c;
+const POWER_BODY_VARIANT: u32 = 0x0282;
+const POWER_BODY_VARIANT_1422: u32 = 0x0284;
+const POWER_BODY_FLAG_A: u32 = 0x0001;
+const POWER_BODY_NP_TAG: u32 = 0x706e;
+const POWER_BODY_FLAG_B: u32 = 0x0001;
+
+/// Build an 88-byte approval body from the stored pairing prefix and console facts.
+///
+/// Layout Velocity fills: prefix at 0..32, host id at 32..38, type at 40..44,
+/// hardware at 44..48, variant at 48..52, flags at 52..56 and 80..84, np tag at
+/// 56..60, firmware at 76..80 and 84..88.
+pub fn build_power_request_body(
+    firmware: u32,
+    hardware: u32,
+    host_id_hex: Option<&str>,
+    prefix: &[u8; PREFIX_SIZE],
+) -> [u8; POWER_BODY_SIZE] {
+    build_power_request_body_with_variant(
+        firmware,
+        hardware,
+        preferred_power_variant(firmware),
+        host_id_hex,
+        prefix,
+    )
+}
+
+fn build_power_request_body_with_variant(
+    firmware: u32,
+    hardware: u32,
+    variant: u32,
+    host_id_hex: Option<&str>,
+    prefix: &[u8; PREFIX_SIZE],
+) -> [u8; POWER_BODY_SIZE] {
+    let mut body = [0u8; POWER_BODY_SIZE];
+    body[..PREFIX_SIZE].copy_from_slice(prefix);
+    if let Some(host) = host_id_hex {
+        if let Some(bytes) = hex_decode_exact(host, 6) {
+            body[32..38].copy_from_slice(&bytes);
+        }
+    }
+    body[40..44].copy_from_slice(&POWER_BODY_TYPE.to_le_bytes());
+    body[44..48].copy_from_slice(&hardware.to_le_bytes());
+    body[48..52].copy_from_slice(&variant.to_le_bytes());
+    body[52..56].copy_from_slice(&POWER_BODY_FLAG_A.to_le_bytes());
+    body[56..60].copy_from_slice(&POWER_BODY_NP_TAG.to_le_bytes());
+    body[76..80].copy_from_slice(&firmware.to_le_bytes());
+    body[80..84].copy_from_slice(&POWER_BODY_FLAG_B.to_le_bytes());
+    body[84..88].copy_from_slice(&firmware.to_le_bytes());
+    body
+}
+
+fn preferred_power_variant(firmware: u32) -> u32 {
+    if (firmware >> 16) == 0x1422 {
+        POWER_BODY_VARIANT_1422
+    } else {
+        POWER_BODY_VARIANT
+    }
+}
+
+fn hardware_candidates(preferred: u32) -> Vec<u32> {
+    let mut out = vec![preferred];
+    for value in [1u32, 2, 3] {
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn variant_candidates(firmware: u32) -> Vec<u32> {
+    let mut out = vec![preferred_power_variant(firmware)];
+    for value in [POWER_BODY_VARIANT, POWER_BODY_VARIANT_1422] {
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn approval_reject_message(result: u32) -> String {
+    match result {
+        0x11 => "The PlayStation rejected the backup approval (0x11). The saved pairing user was not found on this console. Pair again, or save the decimal PSN account ID for this PS5 user.".into(),
+        0x16 => "The PlayStation rejected the backup approval (0x16). The approval request did not match what this console expects. Try Backup all again from the home screen.".into(),
+        0x17 => "The PlayStation rejected the backup approval (0x17). The hardware id in the approval request did not match this console.".into(),
+        other => format!("The PlayStation rejected the backup approval (0x{other:x})."),
+    }
+}
+
+pub fn prefix_from_hex(hex: &str) -> Result<[u8; PREFIX_SIZE], String> {
+    let bytes = hex_decode_exact(hex, PREFIX_SIZE)
+        .ok_or_else(|| "The saved pairing prefix was not valid.".to_string())?;
+    let mut prefix = [0u8; PREFIX_SIZE];
+    prefix.copy_from_slice(&bytes);
+    Ok(prefix)
+}
+
+fn hex_decode_exact(hex: &str, len: usize) -> Option<Vec<u8>> {
+    let cleaned: String = hex.chars().filter(|ch| ch.is_ascii_hexdigit()).collect();
+    if cleaned.len() != len * 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len);
+    for pair in cleaned.as_bytes().chunks(2) {
+        let text = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(text, 16).ok()?);
+    }
+    Some(out)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex_encode(&digest)
+}
+
+pub trait DownloadProgress: Send {
+    fn phase(&mut self, message: &str);
+    fn entry(&mut self, entry_id: u32, index: usize, total: usize);
+}
+
+/// Run backup-all into `output_dir`. Returns the root manifest.
+pub fn download_all(
+    target: &DownloadTarget,
+    console_id: &str,
+    output_dir: &Path,
+    key_source: &dyn KeySource,
+    stop: &AtomicBool,
+    progress: &mut dyn DownloadProgress,
+) -> Result<RootManifest, String> {
+    fs::create_dir_all(output_dir).map_err(|err| err.to_string())?;
+    let prefix = prefix_from_hex(&target.approval_prefix_hex)?;
+    let version = protocol_version_for_firmware(target.firmware.as_deref());
+    let firmware = firmware_body_value(target.firmware.as_deref());
+    let ip: std::net::Ipv4Addr = target
+        .address
+        .parse()
+        .map_err(|_| "The PlayStation address is not valid.".to_string())?;
+
+    progress.phase("Waking the PlayStation for Data Transfer");
+    let _launch = playstation::launch_data_transfer(ip).map_err(|err| err.to_string())?;
+    // Public DT clients always use 1004/1005. SRCH can advertise a different
+    // host-request-port that is not the Data Transfer command listener.
+    let command_addr = SocketAddr::from((ip, COMMAND_PORT));
+    let data_addr = SocketAddr::from((ip, DATA_PORT));
+
+    progress.phase("Connecting to the PlayStation");
+    let mut command =
+        DtChannel::connect_with_retry(command_addr, key_source, version, stop, COMMAND_CONNECT_WAIT)?;
+    progress.phase("Waiting for console approval");
+    let mut approved = false;
+    let mut last_reject = None;
+    'approval: for hardware in hardware_candidates(target.hardware_id) {
+        for variant in variant_candidates(firmware) {
+            if stop.load(Ordering::SeqCst) {
+                return Err("Backup cancelled.".into());
+            }
+            let power_body = build_power_request_body_with_variant(
+                firmware,
+                hardware,
+                variant,
+                target.host_id.as_deref(),
+                &prefix,
+            );
+            let sub = command.request(CMD_POWER, &power_body, stop)?;
+            let power_deadline = Instant::now() + POWER_DEADLINE;
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    return Err("Backup cancelled.".into());
+                }
+                let reply = command.response(CMD_POWER, sub, stop)?;
+                if reply.result == 0 {
+                    approved = true;
+                    break 'approval;
+                }
+                if reply.result == RESULT_POWER_WAIT {
+                    if Instant::now() >= power_deadline {
+                        return Err("The PlayStation did not approve the backup in time.".into());
+                    }
+                    progress.phase("Press the PS5 power button if it asks");
+                    continue;
+                }
+                last_reject = Some(reply.result);
+                // 0x17 is a hardware mismatch. 0x16 has also cleared after trying
+                // other observed hardware ids or client variants on some consoles.
+                if reply.result == 0x17 || reply.result == 0x16 {
+                    break;
+                }
+                return Err(approval_reject_message(reply.result));
+            }
+        }
+    }
+    if !approved {
+        return Err(approval_reject_message(last_reject.unwrap_or(0x16)));
+    }
+
+    progress.phase("Opening the save data channel");
+    let mut data =
+        DtChannel::connect_with_retry(data_addr, key_source, version, stop, DATA_CONNECT_WAIT)?;
+    progress.phase("Asking the console to gather save metadata");
+    download_metadata(&mut data, output_dir, stop, progress)?;
+
+    let entry_ids = list_save_entry_ids(&output_dir.join("metadata.db"))?;
+    let mut entries = Vec::new();
+    let total = entry_ids.len();
+    for (index, entry_id) in entry_ids.iter().copied().enumerate() {
+        if stop.load(Ordering::SeqCst) {
+            return Err("Backup cancelled.".into());
+        }
+        progress.entry(entry_id, index + 1, total);
+        progress.phase(&format!("Downloading save {entry_id}"));
+        let manifest = download_entry(&mut data, entry_id, output_dir, stop)?;
+        entries.push(manifest);
+    }
+
+    progress.phase("Finishing the console session");
+    let bye = command.request(CMD_DISCONNECT, &0u64.to_le_bytes(), stop)?;
+    let bye_reply = command.response(CMD_DISCONNECT, bye, stop)?;
+    if bye_reply.result != 0 {
+        return Err(format!(
+            "The PlayStation did not accept disconnect (0x{:x}).",
+            bye_reply.result
+        ));
+    }
+
+    let created_at = chrono_utc_now();
+    let root = RootManifest {
+        console_id: console_id.to_string(),
+        address: target.address.clone(),
+        created_at,
+        entry_ids,
+        entries,
+    };
+    let manifest_path = output_dir.join("manifest.json");
+    let json = serde_json::to_vec_pretty(&root).map_err(|err| err.to_string())?;
+    fs::write(manifest_path, json).map_err(|err| err.to_string())?;
+    progress.phase("Backup finished");
+    Ok(root)
+}
+
+fn download_metadata(
+    data: &mut DtChannel,
+    output_dir: &Path,
+    stop: &AtomicBool,
+    progress: &mut dyn DownloadProgress,
+) -> Result<(), String> {
+    let prepare_sub = data.request(CMD_PREPARE, &PREPARE_VALUE.to_le_bytes(), stop)?;
+    let deadline = Instant::now() + PREPARE_DEADLINE;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err("Backup cancelled.".into());
+        }
+        let reply = data.response(CMD_PREPARE, prepare_sub, stop)?;
+        if reply.result == 0 {
+            break;
+        }
+        if reply.result != RESULT_BUSY {
+            return Err(format!(
+                "The PlayStation could not prepare save metadata (0x{:x}).",
+                reply.result
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err("The PlayStation did not finish preparing save metadata.".into());
+        }
+        progress.phase("Waiting for the console to prepare save metadata");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    let mut body = [0u8; 8];
+    body[..4].copy_from_slice(&1u32.to_le_bytes());
+    body[4..].copy_from_slice(&1u32.to_le_bytes());
+    let meta_sub = data.request(CMD_TRANSFER, &body, stop)?;
+    let meta = data.response(CMD_TRANSFER, meta_sub, stop)?;
+    if meta.result != 0 {
+        return Err(format!(
+            "The PlayStation did not send save metadata (0x{:x}).",
+            meta.result
+        ));
+    }
+    fs::write(output_dir.join("metadata.db"), &meta.body).map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+fn download_entry(
+    data: &mut DtChannel,
+    entry_id: u32,
+    output_dir: &Path,
+    stop: &AtomicBool,
+) -> Result<EntryManifest, String> {
+    let mut body = [0u8; 8];
+    body[..4].copy_from_slice(&2u32.to_le_bytes());
+    body[4..].copy_from_slice(&entry_id.to_le_bytes());
+    let sub = data.request(CMD_TRANSFER, &body, stop)?;
+    let reply = data.response(CMD_TRANSFER, sub, stop)?;
+    if reply.result != 0 {
+        return Err(format!(
+            "The PlayStation did not start entry {entry_id} (0x{:x}).",
+            reply.result
+        ));
+    }
+
+    let entry_dir = output_dir.join(entry_id.to_string());
+    fs::create_dir_all(&entry_dir).map_err(|err| err.to_string())?;
+    let mut files = Vec::new();
+    let final_header_hex;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err("Backup cancelled.".into());
+        }
+        let raw = data.recv_record(stop)?;
+        let header = parse_gfp5(&raw)?;
+        if header.file_id != entry_id {
+            return Err(format!(
+                "GFP5 file id {} did not match entry {entry_id}.",
+                header.file_id
+            ));
+        }
+        if header.is_final {
+            final_header_hex = hex_encode(&header.raw);
+            break;
+        }
+        let mut remaining = header.size;
+        let mut file_bytes = Vec::with_capacity(header.size as usize);
+        while remaining > 0 {
+            if stop.load(Ordering::SeqCst) {
+                return Err("Backup cancelled.".into());
+            }
+            let chunk = data.recv_record(stop)?;
+            if chunk.len() as u64 > remaining {
+                return Err("A GFP5 payload chunk was longer than declared.".into());
+            }
+            remaining -= chunk.len() as u64;
+            file_bytes.extend_from_slice(&chunk);
+        }
+        let name = Path::new(&header.path)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("payload.bin");
+        let path = entry_dir.join(name);
+        fs::write(&path, &file_bytes).map_err(|err| err.to_string())?;
+        files.push(FileManifest {
+            path: header.path,
+            size: file_bytes.len() as u64,
+            sha256: sha256_hex(&file_bytes),
+            gfp5_header_hex: hex_encode(&header.raw),
+        });
+    }
+    if final_header_hex.is_empty() {
+        return Err(format!("Entry {entry_id} ended without a GFP5 final header."));
+    }
+    let manifest = EntryManifest {
+        entry_id,
+        files,
+        final_header_hex,
+    };
+    let json = serde_json::to_vec_pretty(&manifest).map_err(|err| err.to_string())?;
+    fs::write(entry_dir.join("manifest.json"), json).map_err(|err| err.to_string())?;
+    Ok(manifest)
+}
+
+pub fn list_save_entry_ids(metadata_db: &Path) -> Result<Vec<u32>, String> {
+    let conn = Connection::open(metadata_db).map_err(|err| err.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM dir_entry_info_tbl WHERE target_type = 3 ORDER BY id")
+        .map_err(|err| err.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|err| err.to_string())?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let id = row.map_err(|err| err.to_string())?;
+        if id >= 0 && id <= u32::MAX as i64 {
+            ids.push(id as u32);
+        }
+    }
+    Ok(ids)
+}
+
+fn chrono_utc_now() -> String {
+    // Keep Desktop free of a chrono crate. Format from SystemTime.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Approximate UTC stamp for folder names; precise ISO comes from SQLite elsewhere.
+    format!("{secs}")
+}
+
+pub fn backup_stamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm).
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}{min:02}{sec:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    use super::super::pairing_dt::{
+        self, CommandHeader, SessionKeys, encode_record, pack_command_header, parse_command_header,
+    };
+
+    struct FixedKeys(SessionKeys);
+
+    impl KeySource for FixedKeys {
+        fn derive(
+            &self,
+            _client: &[u8; 16],
+            _server: &[u8; 16],
+            stop: &AtomicBool,
+        ) -> Result<SessionKeys, String> {
+            if stop.load(Ordering::SeqCst) {
+                return Err("Backup cancelled.".into());
+            }
+            Ok(self.0.clone())
+        }
+        fn label(&self) -> String {
+            "test".into()
+        }
+    }
+
+    struct Sink;
+    impl DownloadProgress for Sink {
+        fn phase(&mut self, _message: &str) {}
+        fn entry(&mut self, _entry_id: u32, _index: usize, _total: usize) {}
+    }
+
+    fn keys() -> SessionKeys {
+        SessionKeys {
+            send_key: [1u8; 16],
+            recv_key: [2u8; 16],
+            send_nonce: [3u8; 4],
+            recv_nonce: [4u8; 4],
+        }
+    }
+
+    #[test]
+    fn gfp5_round_trip() {
+        let raw = build_gfp5(7, 12, "saves/PPSA00000/file.bin", false).expect("build");
+        let parsed = parse_gfp5(&raw).expect("parse");
+        assert_eq!(parsed.file_id, 7);
+        assert_eq!(parsed.size, 12);
+        assert!(!parsed.is_final);
+        assert_eq!(parsed.path, "saves/PPSA00000/file.bin");
+        let fin = build_gfp5(7, 0, "", true).expect("final");
+        assert!(parse_gfp5(&fin).expect("parse final").is_final);
+    }
+
+    #[test]
+    fn power_body_writes_prefix_and_host() {
+        let prefix = [0xabu8; 32];
+        let body = build_power_request_body(0x1360_0007, 3, Some("68286C12B3D0"), &prefix);
+        assert_eq!(&body[..32], &prefix);
+        assert_eq!(&body[32..38], &hex_decode_exact("68286C12B3D0", 6).unwrap());
+        assert_eq!(u32::from_le_bytes(body[40..44].try_into().unwrap()), 0x012c);
+        assert_eq!(u32::from_le_bytes(body[44..48].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(body[48..52].try_into().unwrap()), 0x0282);
+        assert_eq!(u32::from_le_bytes(body[52..56].try_into().unwrap()), 0x0001);
+        assert_eq!(u32::from_le_bytes(body[56..60].try_into().unwrap()), 0x706e);
+        assert_eq!(
+            u32::from_le_bytes(body[76..80].try_into().unwrap()),
+            0x1360_0007
+        );
+        assert_eq!(u32::from_le_bytes(body[80..84].try_into().unwrap()), 0x0001);
+        let body_1422 = build_power_request_body(0x1422_0000, 1, None, &prefix);
+        assert_eq!(
+            u32::from_le_bytes(body_1422[48..52].try_into().unwrap()),
+            0x0284
+        );
+    }
+
+    #[test]
+    fn lists_save_entries_from_metadata_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "velocity-dt-meta-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("metadata.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dir_entry_info_tbl (id INTEGER, path TEXT, actual_size INTEGER, target_type INTEGER);
+             INSERT INTO dir_entry_info_tbl VALUES (1, 'a', 10, 1);
+             INSERT INTO dir_entry_info_tbl VALUES (4, 'save', 20, 3);
+             INSERT INTO dir_entry_info_tbl VALUES (9, 'save2', 30, 3);",
+        )
+        .unwrap();
+        assert_eq!(list_save_entry_ids(&db).unwrap(), vec![4, 9]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal console-side channel for one port.
+    fn serve_channel(
+        listener: TcpListener,
+        client_keys: SessionKeys,
+        handler: impl FnOnce(&mut FakeConsole) + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut client_hello = [0u8; 64];
+            stream.read_exact(&mut client_hello).unwrap();
+            let mut server_hello = [0u8; 64];
+            server_hello[..16].fill(9);
+            stream.write_all(&server_hello).unwrap();
+            // Client completion record (encrypted with client send key).
+            let server_recv = SessionKeys {
+                send_key: client_keys.recv_key,
+                recv_key: client_keys.send_key,
+                send_nonce: client_keys.recv_nonce,
+                recv_nonce: client_keys.send_nonce,
+            };
+            let mut fake = FakeConsole {
+                stream,
+                client_keys,
+                server_recv,
+                send_seq: 0,
+                recv_seq: 0,
+            };
+            let _ = fake.recv_plain(); // seq 0 empty
+            handler(&mut fake);
+        })
+    }
+
+    struct FakeConsole {
+        stream: std::net::TcpStream,
+        client_keys: SessionKeys,
+        server_recv: SessionKeys,
+        send_seq: u64,
+        recv_seq: u64,
+    }
+
+    impl FakeConsole {
+        fn recv_plain(&mut self) -> Vec<u8> {
+            let wire = pairing_dt::read_wire_record(
+                &mut self.stream,
+                &AtomicBool::new(false),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .expect("recv");
+            let plain =
+                pairing_dt::decode_record(&self.server_recv, self.recv_seq, &wire).expect("dec");
+            self.recv_seq += 1;
+            plain
+        }
+
+        fn send_plain(&mut self, plain: &[u8]) {
+            // Client decrypts with recv_key; encrypt using encode_record(client_keys).
+            let wire = encode_record(&self.client_keys, self.send_seq, plain);
+            self.send_seq += 1;
+            self.stream.write_all(&wire).unwrap();
+        }
+
+        fn read_request(&mut self) -> (CommandHeader, Vec<u8>) {
+            let header = parse_command_header(&self.recv_plain()).unwrap();
+            let mut body = Vec::new();
+            while (body.len() as u64) < header.size {
+                body.extend_from_slice(&self.recv_plain());
+            }
+            (header, body)
+        }
+
+        fn send_response(&mut self, cmd: u8, sub: u8, result: u32, body: &[u8]) {
+            let header = CommandHeader {
+                cmd,
+                sub,
+                version: 0x130,
+                result,
+                size: body.len() as u64,
+            };
+            self.send_plain(&pack_command_header(&header));
+            if !body.is_empty() {
+                self.send_plain(body);
+            }
+        }
+    }
+
+    #[test]
+    fn loopback_backup_all_writes_manifests() {
+        let command_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let command_port = command_listener.local_addr().unwrap().port();
+        let data_port = data_listener.local_addr().unwrap().port();
+        // Bind DATA_PORT constant is 1005; for the test we temporarily connect by
+        // overriding through a custom flow below instead of download_all's fixed ports.
+        let client_keys = keys();
+        let meta_bytes = {
+            let dir = std::env::temp_dir().join(format!("velocity-dt-seed-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("seed.db");
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE dir_entry_info_tbl (id INTEGER, path TEXT, actual_size INTEGER, target_type INTEGER);
+                 INSERT INTO dir_entry_info_tbl VALUES (42, 'save', 4, 3);",
+            )
+            .unwrap();
+            let bytes = fs::read(&db).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            bytes
+        };
+
+        let command = serve_channel(command_listener, client_keys.clone(), |console| {
+            let (header, body) = console.read_request();
+            assert_eq!(header.cmd, CMD_POWER);
+            assert_eq!(body.len(), POWER_BODY_SIZE);
+            console.send_response(CMD_POWER, header.sub, RESULT_POWER_WAIT, &[]);
+            console.send_response(CMD_POWER, header.sub, 0, &[0u8; 72]);
+            let (bye, _) = console.read_request();
+            assert_eq!(bye.cmd, CMD_DISCONNECT);
+            console.send_response(CMD_DISCONNECT, bye.sub, 0, &[]);
+        });
+
+        let payload = b"SAVE";
+        let data = serve_channel(data_listener, client_keys.clone(), move |console| {
+            let (prep, body) = console.read_request();
+            assert_eq!(prep.cmd, CMD_PREPARE);
+            assert_eq!(body, PREPARE_VALUE.to_le_bytes());
+            console.send_response(CMD_PREPARE, prep.sub, RESULT_BUSY, &[]);
+            console.send_response(CMD_PREPARE, prep.sub, 0, &[]);
+            let (meta, body) = console.read_request();
+            assert_eq!(meta.cmd, CMD_TRANSFER);
+            assert_eq!(&body[..4], &1u32.to_le_bytes());
+            console.send_response(CMD_TRANSFER, meta.sub, 0, &meta_bytes);
+            let (entry, body) = console.read_request();
+            assert_eq!(entry.cmd, CMD_TRANSFER);
+            assert_eq!(&body[..4], &2u32.to_le_bytes());
+            assert_eq!(&body[4..], &42u32.to_le_bytes());
+            console.send_response(CMD_TRANSFER, entry.sub, 0, &[]);
+            let header = build_gfp5(42, payload.len() as u64, "saves/file.bin", false).unwrap();
+            console.send_plain(&header);
+            console.send_plain(payload);
+            let fin = build_gfp5(42, 0, "", true).unwrap();
+            console.send_plain(&fin);
+        });
+
+        // Custom connect using the ephemeral ports.
+        let stop = AtomicBool::new(false);
+        let out = std::env::temp_dir().join(format!("velocity-dt-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).unwrap();
+
+        let mut progress = Sink;
+        let source = FixedKeys(client_keys);
+        let version = 0x130;
+        let mut command_ch = DtChannel::connect(
+            format!("127.0.0.1:{command_port}").parse().unwrap(),
+            &source,
+            version,
+            &stop,
+        )
+        .unwrap();
+        let prefix = [0x11u8; 32];
+        let power = build_power_request_body(0x1360_0007, 3, Some("68286C12B3D0"), &prefix);
+        progress.phase("power");
+        let sub = command_ch.request(CMD_POWER, &power, &stop).unwrap();
+        let wait = command_ch.response(CMD_POWER, sub, &stop).unwrap();
+        assert_eq!(wait.result, RESULT_POWER_WAIT);
+        let ok = command_ch.response(CMD_POWER, sub, &stop).unwrap();
+        assert_eq!(ok.result, 0);
+
+        let mut data_ch = DtChannel::connect(
+            format!("127.0.0.1:{data_port}").parse().unwrap(),
+            &source,
+            version,
+            &stop,
+        )
+        .unwrap();
+        download_metadata(&mut data_ch, &out, &stop, &mut progress).unwrap();
+        let ids = list_save_entry_ids(&out.join("metadata.db")).unwrap();
+        assert_eq!(ids, vec![42]);
+        let entry = download_entry(&mut data_ch, 42, &out, &stop).unwrap();
+        assert_eq!(entry.files.len(), 1);
+        assert_eq!(entry.files[0].size, 4);
+        let bye = command_ch
+            .request(CMD_DISCONNECT, &0u64.to_le_bytes(), &stop)
+            .unwrap();
+        assert_eq!(command_ch.response(CMD_DISCONNECT, bye, &stop).unwrap().result, 0);
+
+        command.join().unwrap();
+        data.join().unwrap();
+        assert!(out.join("42/file.bin").is_file());
+        assert!(out.join("42/manifest.json").is_file());
+        let _ = fs::remove_dir_all(&out);
+    }
+}

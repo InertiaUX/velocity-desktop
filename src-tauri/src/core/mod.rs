@@ -1,7 +1,10 @@
 pub mod activity;
+pub mod backup;
 pub mod consoles;
 pub mod db;
 pub mod discover;
+pub mod dt_download;
+pub mod dt_session;
 pub mod library;
 pub mod net;
 pub mod pairing;
@@ -26,6 +29,7 @@ pub struct CoreState {
     pub db: Mutex<Connection>,
     pub paths: AppPaths,
     pub pairing: pairing::PairingRuntime,
+    pub backup: backup::BackupRuntime,
 }
 
 impl CoreState {
@@ -40,6 +44,7 @@ impl CoreState {
             db: Mutex::new(conn),
             paths,
             pairing: pairing::PairingRuntime::new(),
+            backup: backup::BackupRuntime::new(),
         })
     }
 }

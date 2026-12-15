@@ -40,8 +40,8 @@ pub fn snapshot(state: &CoreState) -> Result<CoreStatus, CoreError> {
         settings,
         console_count: consoles::count(&conn)?,
         library_count: super::library::folder_count(&conn)?,
-        active_jobs: 0,
-        backup_count: 0,
+        active_jobs: if state.backup.status()?.active { 1 } else { 0 },
+        backup_count: super::backup::list_backup_runs(&conn)?.len() as u32,
         worker_available: consoles::any_engine_running(&conn)?,
     })
 }

@@ -49,7 +49,11 @@ pub fn run() {
             commands::pairing_status,
             commands::cancel_pairing,
             commands::unpair_console,
-            commands::forget_console
+            commands::forget_console,
+            commands::start_console_backup,
+            commands::backup_status,
+            commands::cancel_backup,
+            commands::list_backup_runs
         ])
         .run(tauri::generate_context!())
         .expect("error while running Velocity Desktop");

@@ -1,19 +1,25 @@
 # Velocity Desktop
 
-Private source for Velocity Desktop, the local control panel for PlayStation save management.
+Velocity Desktop is the computer app for Velocity, a local-first PlayStation save manager. It finds PlayStations on the local network, keeps a local console list, and gives you a place for the save library, processing, and backups.
 
-The computer becomes the place where consoles, the save library, processing jobs, and backups are organized. Save processing stays in Velocity Worker. The PS5 manager dashboard on port 8888 remains available.
+There are no Velocity accounts. Save files stay on the console, USB, or a folder you choose.
 
-This repository currently holds the desktop foundation plus console registry work: Tauri 2 shell, React navigation, Rust core, SQLite, settings, folder picking, manual console add, local network scan, Velocity presence checks, and stock PlayStation pairing.
+This repository is the open-source Desktop tree under MIT. Prebuilt installers stay on [velocity-desktop-releases](https://github.com/InertiaUX/velocity-desktop-releases).
 
-## Run
+Velocity is not affiliated with PlayStation or SIE.
+
+## Install
+
+Download a build for your computer from [Releases](https://github.com/InertiaUX/velocity-desktop-releases/releases/latest).
+
+## Develop
 
 ```bash
 npm install
 npm run desktop:dev
 ```
 
-If this checkout is on a NAS share, keep Cargo output on the local disk:
+If this checkout is on a network share, keep Cargo output on the local disk:
 
 ```bash
 export CARGO_TARGET_DIR="$HOME/.cache/velocity-desktop/target"
@@ -32,7 +38,11 @@ See `docs/development-setup.md` for the rest of the commands.
 - The window talks to the core through Tauri commands.
 - The core owns the local database and filesystem settings.
 - Worker jobs use the existing Velocity Worker contract.
-- Console work will use documented manager contracts, not manager internals.
+- Console work uses documented manager contracts, not manager internals.
 - No accounts. No hidden save vault.
 
-Hardware success is not claimed from this desktop build. A host preview on loopback is a development process, not a console result.
+## Notes
+
+Pairing and Data Transfer use the Velocity API for session keys. An enrolled velocity-engine worker may answer those jobs. The console you are pairing can stay stock.
+
+Open source does not claim a recorded console, pairing, or backup result. A host preview on loopback is a development process, not a console result.
