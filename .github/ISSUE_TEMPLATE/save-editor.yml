@@ -1,0 +1,50 @@
+name: Save editor
+description: Ask to list a game save editor that uses Velocity.
+title: "Save editor: "
+labels: ["save-editor"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This asks for a game to be added to the public list at https://vty.dev/editors. Listing is not automatic.
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      description: The game this editor is for.
+      placeholder: Game name
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - PS5
+        - PS4
+        - PS4 and PS5
+    validations:
+      required: true
+  - type: input
+    id: link
+    attributes:
+      label: Editor link
+      description: Where to find the editor. A repo, release, or page is fine.
+      placeholder: https://
+    validations:
+      required: true
+  - type: input
+    id: directory
+    attributes:
+      label: Library directory
+      description: The name you want under editors/. Use lowercase letters, numbers, and hyphens.
+      placeholder: game-name
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: What the editor does, and anything else worth knowing.
+    validations:
+      required: false
