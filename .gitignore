@@ -33,11 +33,9 @@ credentials.json
 !.vscode/extensions.json
 .idea
 .DS_Store
+._*
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
-
-# macOS AppleDouble files from network copies
-._*
