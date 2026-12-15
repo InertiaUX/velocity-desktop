@@ -322,7 +322,7 @@ fn run_listener(
                     status.connected = true;
                     status.api_ready = false;
                     status.message =
-                        "The PS5 connected. Waiting for a velocity-engine worker through the Velocity API.".into();
+                        "The PS5 connected. Waiting on Velocity. Keep this window open.".into();
                 });
                 match finish_pairing_handshake(&session, stream, key_source.as_deref()) {
                     Ok(prefix) => {
@@ -490,7 +490,7 @@ pub fn key_source_for_console(
 
 /// Prefer a LAN Velocity key helper, then the Velocity API.
 ///
-/// One public pairing flow asks a nearby oracle over TCP after
+/// GarlicTransfer's public pairing flow asks a nearby oracle over TCP after
 /// the handshake. A velocity-engine helper on the LAN is that fast hop. The
 /// API remains the path when no helper answers.
 fn key_source_for(
@@ -528,7 +528,7 @@ fn key_source_for(
             continue;
         }
         // Prefer a helper on the PlayStation being paired, then any other
-        // jailbroken engine on the LAN.
+        // engine on the LAN.
         let helper_source = pairing_dt::VelocityKeyHelper {
             addr: helper,
             timeout: Duration::from_secs(2),
@@ -564,7 +564,7 @@ impl KeySource for ChainKeySource {
         stop: &AtomicBool,
     ) -> Result<SessionKeys, String> {
         let mut last_err = String::from(
-            "Velocity could not get pairing keys from a LAN helper or the Velocity API.",
+            "Velocity could not get session keys yet. Keep this window open, or try again.",
         );
         for source in &self.sources {
             if stop.load(Ordering::SeqCst) {
@@ -631,6 +631,25 @@ pub fn discovery_reply(
     firmware: &str,
     command_port: u16,
 ) -> Option<Vec<u8>> {
+    discovery_reply_named(
+        packet,
+        bind_ip,
+        host_id,
+        firmware,
+        command_port,
+        PAIRING_HOST_NAME,
+    )
+}
+
+/// Same Data Transfer discovery reply, with the name the console should show.
+pub fn discovery_reply_named(
+    packet: &[u8],
+    bind_ip: Ipv4Addr,
+    host_id: &str,
+    firmware: &str,
+    command_port: u16,
+    host_name: &str,
+) -> Option<Vec<u8>> {
     let command = packet.split(|byte| *byte == b' ').next()?;
     let common = format!(
         "HTTP/1.1 200 Ok\nhost-id:{host_id}\nhost-request-port:{command_port}\ndevice-discovery-protocol-version:{DDP_VERSION_PS5}\n"
@@ -638,7 +657,7 @@ pub fn discovery_reply(
     if command == b"SRCH" {
         return Some(
             format!(
-                "{common}host-type:PS5\nhost-name:{PAIRING_HOST_NAME}\nsystem-version:{firmware}\n"
+                "{common}host-type:PS5\nhost-name:{host_name}\nsystem-version:{firmware}\n"
             )
             .into_bytes(),
         );
@@ -655,15 +674,22 @@ pub fn discovery_reply(
     None
 }
 
-fn mapped_address(ip: Ipv4Addr) -> String {
+pub(crate) fn mapped_address_bytes(ip: Ipv4Addr) -> [u8; 16] {
     let mut bytes = [0u8; 16];
     bytes[10] = 0xff;
     bytes[11] = 0xff;
     bytes[12..].copy_from_slice(&ip.octets());
-    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+    bytes
 }
 
-fn local_ipv4_for(ps5_ip: Ipv4Addr) -> Result<Ipv4Addr, CoreError> {
+pub(crate) fn mapped_address(ip: Ipv4Addr) -> String {
+    mapped_address_bytes(ip)
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect()
+}
+
+pub(crate) fn local_ipv4_for(ps5_ip: Ipv4Addr) -> Result<Ipv4Addr, CoreError> {
     let socket = UdpSocket::bind(("0.0.0.0", 0))?;
     socket.connect((ps5_ip, PAIRING_DISCOVERY_PORT))?;
     match socket.local_addr()? {
@@ -674,7 +700,7 @@ fn local_ipv4_for(ps5_ip: Ipv4Addr) -> Result<Ipv4Addr, CoreError> {
     }
 }
 
-fn local_host_id(conn: &Connection) -> Result<String, CoreError> {
+pub(crate) fn local_host_id(conn: &Connection) -> Result<String, CoreError> {
     if let Some(existing) = conn
         .query_row(
             "SELECT value FROM settings WHERE key = ?1",

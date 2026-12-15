@@ -20,7 +20,7 @@ export function Logo() {
         <path d="M32 41.2 L45.6 27.4" fill="none" stroke="#ececec" strokeWidth="2.6" strokeLinecap="round" />
         <circle cx="32" cy="41.2" r="3.3" fill="#8ec8ff" />
       </svg>
-      <span>Velocity</span>
+      <span>Velocity Beta</span>
     </span>
   )
 }

@@ -414,6 +414,37 @@ pub fn save_pairing_identifier(
         .ok_or_else(|| CoreError::InvalidConsole("The paired console could not be saved.".into()))
 }
 
+/// Hardware id and client variant that this console last accepted for Data Transfer.
+pub fn dt_profile(conn: &Connection, id: &str) -> Result<Option<(u32, u32)>, CoreError> {
+    let row: Option<(Option<i64>, Option<i64>)> = conn
+        .query_row(
+            "SELECT dt_hardware, dt_variant FROM consoles WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((Some(hardware), Some(variant))) if hardware >= 0 && variant >= 0 => {
+            Some((hardware as u32, variant as u32))
+        }
+        _ => None,
+    })
+}
+
+/// Remember the approval hardware id and variant that this console accepted.
+pub fn save_dt_profile(
+    conn: &Connection,
+    id: &str,
+    hardware: u32,
+    variant: u32,
+) -> Result<(), CoreError> {
+    conn.execute(
+        "UPDATE consoles SET dt_hardware = ?2, dt_variant = ?3 WHERE id = ?1",
+        rusqlite::params![id, hardware as i64, variant as i64],
+    )?;
+    Ok(())
+}
+
 /// Read the saved Data Transfer approval prefix for a console, if present.
 pub fn approval_prefix(conn: &Connection, id: &str) -> Result<Option<String>, CoreError> {
     let prefix: Option<String> = conn

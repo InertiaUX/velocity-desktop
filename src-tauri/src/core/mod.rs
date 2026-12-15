@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod activity;
 pub mod backup;
 pub mod consoles;
@@ -5,6 +6,7 @@ pub mod db;
 pub mod discover;
 pub mod dt_download;
 pub mod dt_session;
+pub mod dt_upload;
 pub mod library;
 pub mod net;
 pub mod pairing;
@@ -14,6 +16,8 @@ pub mod pairing_dt;
 pub mod paths;
 pub mod playstation;
 pub mod probe;
+pub mod restore;
+pub mod save_jobs;
 pub mod settings;
 pub mod sfo;
 pub mod status;
@@ -30,6 +34,8 @@ pub struct CoreState {
     pub paths: AppPaths,
     pub pairing: pairing::PairingRuntime,
     pub backup: backup::BackupRuntime,
+    pub restore: restore::RestoreRuntime,
+    pub save_jobs: save_jobs::SaveJobRuntime,
 }
 
 impl CoreState {
@@ -40,11 +46,14 @@ impl CoreState {
         consoles::prune_placeholders(&conn)?;
         activity::record(&conn, "core", "Desktop core started")?;
         discover::start_background(paths.db_path.clone());
+        let save_jobs = save_jobs::SaveJobRuntime::new(paths.db_path.clone());
         Ok(Self {
             db: Mutex::new(conn),
             paths,
             pairing: pairing::PairingRuntime::new(),
             backup: backup::BackupRuntime::new(),
+            restore: restore::RestoreRuntime::new(),
+            save_jobs,
         })
     }
 }

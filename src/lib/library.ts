@@ -1,5 +1,8 @@
 import type { LibrarySave } from './types'
 
+/** Saves with no title ID share this library folder. */
+export const UNKNOWN_GAME_KEY = 'unknown'
+
 export type GameGroup = {
   key: string
   titleId: string | null
@@ -9,33 +12,55 @@ export type GameGroup = {
   saves: LibrarySave[]
 }
 
+export function isUnknownGame(group: GameGroup): boolean {
+  return group.key === UNKNOWN_GAME_KEY
+}
+
 /** Group a flat save list into one entry per game, keeping save order. */
 export function groupByGame(saves: LibrarySave[]): GameGroup[] {
   const groups = new Map<string, GameGroup>()
   for (const save of saves) {
-    const key = (save.titleId ?? save.titleName).toLowerCase()
+    const titleId = save.titleId?.trim() || null
+    const known = titleId !== null
+    const key = known ? titleId.toLowerCase() : UNKNOWN_GAME_KEY
     let group = groups.get(key)
     if (!group) {
       group = {
         key,
-        titleId: save.titleId,
-        titleName: save.titleName,
+        titleId: known ? titleId : null,
+        titleName: known ? save.titleName : 'Unknown',
         platform: save.platform,
-        coverDataUrl: save.coverDataUrl,
+        coverDataUrl: known ? save.coverDataUrl : null,
         saves: [],
       }
       groups.set(key, group)
     }
     group.saves.push(save)
-    group.titleId ??= save.titleId
-    group.platform ??= save.platform
-    if (!group.coverDataUrl && save.coverDataUrl) {
-      group.coverDataUrl = save.coverDataUrl
+    if (known) {
+      group.titleId ??= titleId
+      group.platform ??= save.platform
+      if (!group.coverDataUrl && save.coverDataUrl) {
+        group.coverDataUrl = save.coverDataUrl
+      }
+    } else if (group.platform !== save.platform) {
+      group.platform = null
     }
   }
-  return Array.from(groups.values()).sort((left, right) =>
-    left.titleName.toLowerCase().localeCompare(right.titleName.toLowerCase()),
-  )
+  const unknown = groups.get(UNKNOWN_GAME_KEY)
+  if (unknown) {
+    unknown.saves.sort((left, right) =>
+      left.saveName.toLowerCase().localeCompare(right.saveName.toLowerCase()),
+    )
+  }
+  return Array.from(groups.values()).sort((left, right) => {
+    if (left.key === UNKNOWN_GAME_KEY) {
+      return 1
+    }
+    if (right.key === UNKNOWN_GAME_KEY) {
+      return -1
+    }
+    return left.titleName.toLowerCase().localeCompare(right.titleName.toLowerCase())
+  })
 }
 
 /** A readable label for where a save was found. */

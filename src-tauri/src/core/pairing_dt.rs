@@ -2,8 +2,8 @@
 //!
 //! This module reads the one encrypted request a PS5 sends during a Data
 //! Transfer menu pairing and keeps its 32-byte identifier. It is clean-room
-//! Velocity code. It does not copy another project's source, does not use a
-//! an upstream oracle, and does not embed any upstream PSK constant.
+//! Velocity code. It does not copy GarlicTransfer source, does not use a
+//! GarlicSaves or HTOS oracle, and does not embed any upstream PSK constant.
 //!
 //! The wire facts it relies on are public protocol facts: a 64-byte
 //! authenticated handshake (16-byte value plus padding each way), an
@@ -74,7 +74,7 @@ impl SessionKeys {
         }
     }
 
-    /// Swap send/recv halves. One public pairing layout reads the first
+    /// Swap send/recv halves. Public GarlicTransfer pairing reads the first
     /// 16 key bytes and the nonce at offset 32 as the PC receive material.
     pub fn swapped_receive_layout(&self) -> Self {
         Self {
@@ -89,7 +89,7 @@ impl SessionKeys {
 /// A source of Data Transfer session keys for one connection.
 ///
 /// The console side of this contract is a Velocity-owned key helper. Velocity
-/// does not call an upstream oracle.
+/// does not call GarlicSaves, HTOS, or a GarlicTransfer oracle.
 pub trait KeySource: Send {
     /// Derive the listener's session keys from the handshake values.
     ///
@@ -430,7 +430,7 @@ pub(crate) fn read_exact_until<R: Read>(
 /// jailbroken PS5. The request frame is `b"VLCY"`, a version byte, and the two
 /// 16-byte handshake values. A success response is `b"VLCY"`, a zero status
 /// byte, then `send_key`, `recv_key`, `send_nonce`, and `recv_nonce`. This is
-/// a Velocity contract, not an upstream transfer protocol.
+/// a Velocity contract, not a GarlicTransfer or GarlicSaves protocol.
 pub struct VelocityKeyHelper {
     pub addr: SocketAddr,
     pub timeout: Duration,

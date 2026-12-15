@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use crate::error::CoreError;
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 8;
 
 pub fn open(path: &Path) -> Result<Connection, CoreError> {
     let conn = Connection::open(path)?;
@@ -95,6 +95,68 @@ pub fn migrate(conn: &Connection) -> Result<(), CoreError> {
             BEGIN;
             ALTER TABLE consoles ADD COLUMN approval_prefix TEXT;
             PRAGMA user_version = 4;
+            COMMIT;
+            ",
+        )?;
+        version = 4;
+    }
+    if version < 5 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            ALTER TABLE consoles ADD COLUMN dt_hardware INTEGER;
+            ALTER TABLE consoles ADD COLUMN dt_variant INTEGER;
+            PRAGMA user_version = 5;
+            COMMIT;
+            ",
+        )?;
+        version = 5;
+    }
+    if version < 6 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS save_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                operation TEXT NOT NULL,
+                save_id TEXT NOT NULL,
+                save_name TEXT NOT NULL,
+                title_name TEXT NOT NULL,
+                route TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                state TEXT NOT NULL,
+                error TEXT,
+                summary TEXT
+            );
+            PRAGMA user_version = 6;
+            COMMIT;
+            ",
+        )?;
+    }
+    if version < 7 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS accounts (
+                account_hex TEXT PRIMARY KEY,
+                account_decimal TEXT NOT NULL,
+                psn TEXT,
+                source TEXT NOT NULL,
+                console_name TEXT,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+            PRAGMA user_version = 7;
+            COMMIT;
+            ",
+        )?;
+    }
+    if version < 8 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            ALTER TABLE save_jobs ADD COLUMN output_path TEXT;
+            PRAGMA user_version = 8;
             COMMIT;
             ",
         )?;

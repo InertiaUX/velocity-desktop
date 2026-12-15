@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react'
 import { BackupWizard } from '../components/BackupWizard'
+import { RestoreWizard } from '../components/RestoreWizard'
 import { ConsoleArt } from '../components/ConsoleArt'
 import { EmptyState } from '../components/EmptyState'
+import { Loading } from '../components/Loading'
 import { PairWizard } from '../components/PairWizard'
 import {
   addConsole,
@@ -67,6 +69,7 @@ export function ConsolesPage() {
   const [usbChoice, setUsbChoice] = useState('')
   const [pairingId, setPairingId] = useState<string | null>(null)
   const [backupId, setBackupId] = useState<string | null>(null)
+  const [restoreId, setRestoreId] = useState<string | null>(null)
 
   const selected = useMemo(
     () => consoles.find((console) => console.id === selectedId) ?? null,
@@ -79,6 +82,10 @@ export function ConsolesPage() {
   const backupConsole = useMemo(
     () => consoles.find((console) => console.id === backupId) ?? null,
     [consoles, backupId],
+  )
+  const restoreConsole = useMemo(
+    () => consoles.find((console) => console.id === restoreId) ?? null,
+    [consoles, restoreId],
   )
 
   async function run(kind: string, work: () => Promise<void>) {
@@ -119,6 +126,9 @@ export function ConsolesPage() {
         </p>
       </header>
       {error ? <p className="error">{error}</p> : null}
+      {busy === 'ps-scan' ? <Loading label="Searching for PlayStations." /> : null}
+      {busy === 'scan' ? <Loading label="Searching for Velocity." /> : null}
+      {busy === 'refresh' ? <Loading label="Checking saved consoles." /> : null}
 
       <section className="panel locator-bar">
         <div className="locator-head">
@@ -267,14 +277,24 @@ export function ConsolesPage() {
                     </button>
                   ) : null}
                   {console.kind === 'playstation' && console.linkState === 'linked' ? (
-                    <button
-                      className="btn btn-small"
-                      type="button"
-                      disabled={!runtime || busy !== null}
-                      onClick={() => setBackupId(console.id)}
-                    >
-                      Backup all
-                    </button>
+                    <>
+                      <button
+                        className="btn btn-small"
+                        type="button"
+                        disabled={!runtime || busy !== null}
+                        onClick={() => setBackupId(console.id)}
+                      >
+                        Backup all
+                      </button>
+                      <button
+                        className="btn btn-small"
+                        type="button"
+                        disabled={!runtime || busy !== null}
+                        onClick={() => setRestoreId(console.id)}
+                      >
+                        Restore
+                      </button>
+                    </>
                   ) : null}
                   <button
                     className="btn btn-small"
@@ -375,7 +395,8 @@ export function ConsolesPage() {
               <p className="muted">
                 This PS5 is paired on this computer
                 {selected.pairedAt ? ` · ${selected.pairedAt}` : ''}. Backup all
-                copies encrypted saves over Data Transfer into your backup folder.
+                copies encrypted saves over Data Transfer. Restore sends a backup
+                back to this PS5.
               </p>
               <div className="console-tile-actions">
                 <button
@@ -385,6 +406,14 @@ export function ConsolesPage() {
                   onClick={() => setBackupId(selected.id)}
                 >
                   Backup all saves
+                </button>
+                <button
+                  className="btn btn-small"
+                  type="button"
+                  disabled={!runtime || busy !== null}
+                  onClick={() => setRestoreId(selected.id)}
+                >
+                  Restore
                 </button>
                 <button
                   className="btn btn-small"
@@ -470,6 +499,18 @@ export function ConsolesPage() {
           runtime={Boolean(runtime)}
           onClose={() => {
             setBackupId(null)
+            void refresh()
+          }}
+        />
+      ) : null}
+
+      {restoreConsole && restoreConsole.kind === 'playstation' && restoreConsole.linkState === 'linked' ? (
+        <RestoreWizard
+          key={restoreConsole.id}
+          console={restoreConsole}
+          runtime={Boolean(runtime)}
+          onClose={() => {
+            setRestoreId(null)
             void refresh()
           }}
         />

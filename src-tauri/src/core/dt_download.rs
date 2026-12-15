@@ -2,7 +2,7 @@
 //!
 //! Public stage sequence: `0x91` approval, `0xA0` prepare, `0xB2` metadata and
 //! entries, GFP5 receive, `0x94` disconnect. Clean-room Velocity code. Does not
-//! copy another project's source.
+//! copy GarlicTransfer source.
 
 use std::fs;
 use std::net::SocketAddr;
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::dt_session::{
@@ -43,10 +43,13 @@ pub struct DownloadTarget {
     pub host_id: Option<String>,
     pub firmware: Option<String>,
     pub approval_prefix_hex: String,
+    /// Hardware id to try first. A saved profile replaces the default of 3.
     pub hardware_id: u32,
+    /// Client variant that this console accepted before, when one is saved.
+    pub saved_variant: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileManifest {
     pub path: String,
@@ -55,7 +58,7 @@ pub struct FileManifest {
     pub gfp5_header_hex: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryManifest {
     pub entry_id: u32,
@@ -63,7 +66,7 @@ pub struct EntryManifest {
     pub final_header_hex: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RootManifest {
     pub console_id: String,
@@ -189,21 +192,68 @@ fn preferred_power_variant(firmware: u32) -> u32 {
     }
 }
 
-fn hardware_candidates(preferred: u32) -> Vec<u32> {
-    let mut out = vec![preferred];
-    for value in [1u32, 2, 3] {
-        if !out.contains(&value) {
-            out.push(value);
-        }
-    }
-    out
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ApprovalTry {
+    hardware: u32,
+    variant: u32,
+    include_host: bool,
+    firmware: u32,
 }
 
-fn variant_candidates(firmware: u32) -> Vec<u32> {
-    let mut out = vec![preferred_power_variant(firmware)];
-    for value in [POWER_BODY_VARIANT, POWER_BODY_VARIANT_1422] {
-        if !out.contains(&value) {
-            out.push(value);
+fn push_unique(out: &mut Vec<ApprovalTry>, candidate: ApprovalTry) {
+    if !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+/// Approval bodies to try, saved profile first, then other hardware ids,
+/// client variants, a missing host id, and a cleared firmware field.
+fn approval_tries(preferred_hardware: u32, saved_variant: Option<u32>, firmware: u32) -> Vec<ApprovalTry> {
+    let mut out = Vec::new();
+    let preferred_variant = preferred_power_variant(firmware);
+    if let Some(variant) = saved_variant {
+        push_unique(
+            &mut out,
+            ApprovalTry {
+                hardware: preferred_hardware,
+                variant,
+                include_host: true,
+                firmware,
+            },
+        );
+    }
+    let mut hardwares = vec![preferred_hardware];
+    for value in [1u32, 2, 3, 0, 4] {
+        if !hardwares.contains(&value) {
+            hardwares.push(value);
+        }
+    }
+    let mut variants = vec![preferred_variant, POWER_BODY_VARIANT, POWER_BODY_VARIANT_1422, 0x0280];
+    variants.dedup();
+    for hardware in hardwares {
+        for variant in &variants {
+            push_unique(
+                &mut out,
+                ApprovalTry {
+                    hardware,
+                    variant: *variant,
+                    include_host: true,
+                    firmware,
+                },
+            );
+        }
+    }
+    for hardware in [preferred_hardware, 1, 2, 3] {
+        for variant in [preferred_variant, POWER_BODY_VARIANT, POWER_BODY_VARIANT_1422] {
+            push_unique(
+                &mut out,
+                ApprovalTry {
+                    hardware,
+                    variant,
+                    include_host: false,
+                    firmware: 0,
+                },
+            );
         }
     }
     out
@@ -251,6 +301,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 pub trait DownloadProgress: Send {
     fn phase(&mut self, message: &str);
     fn entry(&mut self, entry_id: u32, index: usize, total: usize);
+    fn approved(&mut self, _hardware_id: u32, _variant: u32) {}
 }
 
 /// Run backup-all into `output_dir`. Returns the root manifest.
@@ -284,44 +335,49 @@ pub fn download_all(
     progress.phase("Waiting for console approval");
     let mut approved = false;
     let mut last_reject = None;
-    'approval: for hardware in hardware_candidates(target.hardware_id) {
-        for variant in variant_candidates(firmware) {
+    'approval: for candidate in approval_tries(target.hardware_id, target.saved_variant, firmware) {
+        if stop.load(Ordering::SeqCst) {
+            return Err("Backup cancelled.".into());
+        }
+        let host = if candidate.include_host {
+            target.host_id.as_deref()
+        } else {
+            None
+        };
+        let power_body = build_power_request_body_with_variant(
+            candidate.firmware,
+            candidate.hardware,
+            candidate.variant,
+            host,
+            &prefix,
+        );
+        let sub = command.request(CMD_POWER, &power_body, stop)?;
+        let power_deadline = Instant::now() + POWER_DEADLINE;
+        loop {
             if stop.load(Ordering::SeqCst) {
                 return Err("Backup cancelled.".into());
             }
-            let power_body = build_power_request_body_with_variant(
-                firmware,
-                hardware,
-                variant,
-                target.host_id.as_deref(),
-                &prefix,
-            );
-            let sub = command.request(CMD_POWER, &power_body, stop)?;
-            let power_deadline = Instant::now() + POWER_DEADLINE;
-            loop {
-                if stop.load(Ordering::SeqCst) {
-                    return Err("Backup cancelled.".into());
-                }
-                let reply = command.response(CMD_POWER, sub, stop)?;
-                if reply.result == 0 {
-                    approved = true;
-                    break 'approval;
-                }
-                if reply.result == RESULT_POWER_WAIT {
-                    if Instant::now() >= power_deadline {
-                        return Err("The PlayStation did not approve the backup in time.".into());
-                    }
-                    progress.phase("Press the PS5 power button if it asks");
-                    continue;
-                }
-                last_reject = Some(reply.result);
-                // 0x17 is a hardware mismatch. 0x16 has also cleared after trying
-                // other observed hardware ids or client variants on some consoles.
-                if reply.result == 0x17 || reply.result == 0x16 {
-                    break;
-                }
-                return Err(approval_reject_message(reply.result));
+            let reply = command.response(CMD_POWER, sub, stop)?;
+            if reply.result == 0 {
+                progress.approved(candidate.hardware, candidate.variant);
+                approved = true;
+                break 'approval;
             }
+            if reply.result == RESULT_POWER_WAIT {
+                if Instant::now() >= power_deadline {
+                    return Err("The PlayStation did not approve the backup in time. Press the power button once if it asks, then try Backup all again.".into());
+                }
+                progress.phase("Press the PS5 power button once if it asks. Velocity is still waiting.");
+                continue;
+            }
+            last_reject = Some(reply.result);
+            // 0x17 is a hardware mismatch. 0x16 has also cleared after another
+            // hardware id, client variant, host id, or firmware field.
+            if reply.result == 0x17 || reply.result == 0x16 {
+                progress.phase("The console did not accept that approval request. Trying another.");
+                break;
+            }
+            return Err(approval_reject_message(reply.result));
         }
     }
     if !approved {
@@ -625,6 +681,18 @@ mod tests {
             u32::from_le_bytes(body_1422[48..52].try_into().unwrap()),
             0x0284
         );
+    }
+
+    #[test]
+    fn approval_tries_saved_profile_then_other_hardware() {
+        let tries = approval_tries(3, Some(0x0284), 0x1440_0005);
+        assert_eq!(tries[0].hardware, 3);
+        assert_eq!(tries[0].variant, 0x0284);
+        assert!(tries.iter().any(|candidate| candidate.hardware == 1));
+        assert!(tries.iter().any(|candidate| candidate.hardware == 0));
+        assert!(tries.iter().any(|candidate| candidate.hardware == 4));
+        assert!(tries.iter().any(|candidate| !candidate.include_host && candidate.firmware == 0));
+        assert!(tries.len() > 8);
     }
 
     #[test]

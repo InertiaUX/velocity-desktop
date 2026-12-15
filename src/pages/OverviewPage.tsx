@@ -1,11 +1,12 @@
 import { EmptyState } from '../components/EmptyState'
+import { Loading } from '../components/Loading'
 import { useDesktop } from '../state/context'
 
 export function OverviewPage() {
   const { ready, error, status } = useDesktop()
 
   if (!ready) {
-    return <p className="muted">Starting the desktop core…</p>
+    return <Loading label="Starting Velocity Desktop." />
   }
 
   return (
@@ -14,7 +15,7 @@ export function OverviewPage() {
         <h1>Overview</h1>
         <p className="muted">
           Saved consoles on this computer, plus saves found in the library
-          folder. Processing and backups stay at zero until those jobs are built.
+          folder. Start a job from a save when you want Velocity to work on it.
         </p>
       </header>
       {error ? <p className="error">{error}</p> : null}
@@ -41,7 +42,7 @@ export function OverviewPage() {
         <p className="muted">
           {status?.workerAvailable
             ? 'A Velocity manager answered on this computer or local network.'
-            : 'No Velocity manager is answering yet. Processing stays off until one is found.'}
+            : 'No Velocity manager is answering yet. A save job can still go through Velocity.'}
         </p>
       </section>
       <section className="panel">

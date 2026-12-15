@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   getCoreStatus,
   isDesktopRuntime,
@@ -12,6 +12,7 @@ import type {
   CoreStatus,
   DesktopSettings,
 } from '../lib/types'
+import { checkForUpdate } from '../lib/updates'
 import { DesktopContext } from './context'
 
 const BROWSER_ERROR =
@@ -24,6 +25,7 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<CoreStatus | null>(null)
   const [activity, setActivity] = useState<ActivityEvent[]>([])
   const [consoles, setConsoles] = useState<ConsoleRecord[]>([])
+  const updateChecked = useRef(false)
 
   const refresh = useCallback(async () => {
     if (!runtime) {
@@ -86,6 +88,18 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
       cancelled = true
     }
   }, [runtime])
+
+  useEffect(() => {
+    if (!runtime || !status || updateChecked.current) {
+      return
+    }
+    if (status.settings.autoUpdate === false) {
+      updateChecked.current = true
+      return
+    }
+    updateChecked.current = true
+    void checkForUpdate(true).catch(() => undefined)
+  }, [runtime, status])
 
   useEffect(() => {
     if (!runtime) {

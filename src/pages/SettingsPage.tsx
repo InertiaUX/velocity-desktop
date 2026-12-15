@@ -1,11 +1,15 @@
 import { FormEvent, useState } from 'react'
+import { Loading } from '../components/Loading'
 import { pickFolder } from '../lib/core'
+import { reportIssue } from '../lib/support'
+import { checkForUpdate } from '../lib/updates'
 import { useDesktop } from '../state/context'
 
 export function SettingsPage() {
   const { runtime, status, saveSettings } = useDesktop()
-  const [busy, setBusy] = useState<'library' | 'backup' | 'api' | null>(null)
+  const [busy, setBusy] = useState<'library' | 'backup' | 'api' | 'update' | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [updateNote, setUpdateNote] = useState<string | null>(null)
   const [apiUrl, setApiUrl] = useState<string | null>(null)
 
   const apiUrlValue = apiUrl ?? status?.settings.pairingApiUrl ?? 'https://api.vty.dev'
@@ -110,6 +114,67 @@ export function SettingsPage() {
             </button>
           </div>
         </form>
+      </section>
+      <section className="panel">
+        <h2>Updates</h2>
+        <p className="muted">
+          Version {status?.appVersion ?? 'unavailable'}. Automatic updates are
+          on unless you turn them off.
+        </p>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={status?.settings.autoUpdate !== false}
+            disabled={!runtime || busy !== null}
+            onChange={(event) => {
+              if (!status) {
+                return
+              }
+              void saveSettings({
+                libraryPath: status.settings.libraryPath,
+                backupPath: status.settings.backupPath,
+                pairingApiUrl: status.settings.pairingApiUrl,
+                autoUpdate: event.target.checked,
+              }).catch((err: unknown) => {
+                setError(err instanceof Error ? err.message : String(err))
+              })
+            }}
+          />
+          Install updates automatically
+        </label>
+        <button
+          className="btn"
+          type="button"
+          disabled={!runtime || busy !== null}
+          onClick={() => {
+            setBusy('update')
+            setUpdateNote(null)
+            void checkForUpdate(true)
+              .then((message) => setUpdateNote(message))
+              .catch((err: unknown) => {
+                setError(err instanceof Error ? err.message : String(err))
+              })
+              .finally(() => setBusy(null))
+          }}
+        >
+          Check for updates
+        </button>
+        {busy === 'update' ? <Loading label="Checking for an update." /> : null}
+        {updateNote ? <p className="muted">{updateNote}</p> : null}
+      </section>
+      <section className="panel">
+        <h2>Issues</h2>
+        <p className="muted">
+          Send a problem to the Velocity Desktop GitHub repository. The version
+          is included so it is easier to tell what you were running.
+        </p>
+        <button
+          className="btn"
+          type="button"
+          onClick={() => void reportIssue(status?.appVersion ?? '')}
+        >
+          Report an issue
+        </button>
       </section>
       <section className="panel">
         <h2>Desktop core</h2>

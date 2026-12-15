@@ -68,7 +68,8 @@ input {
   margin-top: 12px;
 }
 
-.field input {
+.field input,
+.field select {
   width: min(100%, 280px);
   padding: 8px 10px;
   border: 1px solid var(--line);
@@ -434,6 +435,31 @@ input {
   font-size: 0.86rem;
 }
 
+.save-folder {
+  width: 68%;
+  height: 72%;
+  display: grid;
+  align-content: end;
+}
+
+.save-folder-tab {
+  width: 42%;
+  height: 12px;
+  margin-left: 6px;
+  border: 1px solid var(--line-strong);
+  border-bottom: 0;
+  border-radius: 6px 8px 0 0;
+  background: var(--bg-hover);
+}
+
+.save-folder-body {
+  height: 70%;
+  margin-top: -1px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px 12px 12px 12px;
+  background: linear-gradient(180deg, rgba(142, 200, 255, 0.16), var(--bg-soft));
+}
+
 .save-card-body {
   display: grid;
   gap: 4px;
@@ -472,6 +498,34 @@ input {
   padding: 20px;
 }
 
+.modal-wide {
+  width: min(640px, 100%);
+  max-height: calc(100dvh - 48px);
+  overflow: hidden;
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
+.modal-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.modal-scroll::-webkit-scrollbar {
+  width: 10px;
+}
+
+.modal-scroll::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 99px;
+}
+
 .modal h2,
 .modal-step {
   margin: 0;
@@ -492,8 +546,6 @@ input {
   padding: 0;
   display: grid;
   gap: 8px;
-  max-height: 320px;
-  overflow-y: auto;
 }
 
 .save-list-item {
@@ -506,11 +558,24 @@ input {
   border-radius: var(--radius-sm);
 }
 
+.save-list-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
 .save-list-name {
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.save-psn {
+  color: var(--muted);
+  font-weight: 400;
+  flex-shrink: 0;
 }
 
 .save-list-meta {
@@ -556,6 +621,66 @@ input {
 
 .pair-wait-list li.is-done span {
   color: var(--ok);
+}
+
+.btn.is-ok {
+  border-color: var(--blue);
+  color: var(--blue-strong);
+  box-shadow: 0 0 16px rgba(142, 200, 255, 0.55);
+}
+
+.btn.is-bad {
+  border-color: var(--danger);
+  color: var(--danger);
+  box-shadow: 0 0 16px rgba(240, 113, 120, 0.45);
+}
+
+.account-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+
+.account-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+
+.account-list p {
+  margin: 4px 0 0;
+}
+
+.account-id {
+  font-family: var(--mono);
+  font-size: 0.86rem;
+  overflow-wrap: anywhere;
+}
+
+.account-help {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.text-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
 }
 
 .activity-list {

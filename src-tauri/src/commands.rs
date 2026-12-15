@@ -1,12 +1,15 @@
 use tauri::State;
 
 use crate::core::CoreState;
+use crate::core::accounts::{self, PsnAccount};
 use crate::core::activity::{self, ActivityEvent};
 use crate::core::consoles::{self, ConsoleRecord};
 use crate::core::db;
 use crate::core::discover;
 use crate::core::library::{self, LibrarySave};
 use crate::core::backup::{self, BackupRun, BackupStatus};
+use crate::core::restore::RestoreStatus;
+use crate::core::save_jobs::{self, SaveJob, SaveJobRequest};
 use crate::core::pairing::{self, PairingStatus};
 use crate::core::playstation;
 use crate::core::settings::{self, DesktopSettings};
@@ -191,6 +194,66 @@ pub async fn add_playstation(
 }
 
 #[tauri::command]
+pub fn list_accounts(state: State<'_, CoreState>) -> Result<Vec<PsnAccount>, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    accounts::list(&conn).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn check_accounts(state: State<'_, CoreState>) -> Result<Vec<PsnAccount>, String> {
+    let targets = {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        accounts::manager_targets(&conn).map_err(String::from)?
+    };
+    let found = accounts::fetch_manager_accounts(&targets);
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    let saved = accounts::check(&conn, &found).map_err(String::from)?;
+    activity::record(&conn, "accounts", "Checked for accounts.").map_err(String::from)?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn add_psn_account(state: State<'_, CoreState>, psn: String) -> Result<Vec<PsnAccount>, String> {
+    if let Some(account) = accounts::account_id_input(&psn) {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        accounts::remember(&conn, &account).map_err(String::from)?;
+        activity::record(&conn, "accounts", "Saved an account ID.").map_err(String::from)?;
+        return accounts::list(&conn).map_err(Into::into);
+    }
+    let name = accounts::require_psn(&psn).map_err(String::from)?;
+    let (targets, api_url) = {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        let targets = accounts::manager_targets(&conn).map_err(String::from)?;
+        let api_url = settings::pairing_api_url(&conn).map_err(String::from)?;
+        (targets, api_url)
+    };
+    let found = if targets.is_empty() {
+        None
+    } else {
+        accounts::lookup_psn(&targets, &name).ok().flatten()
+    };
+    let found = match found {
+        Some(found) => Some(found),
+        None => accounts::lookup_public(&api_url, &name).ok().flatten(),
+    };
+    let Some(found) = found else {
+        return Err(accounts::LOOKUP_MISSED.into());
+    };
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    accounts::remember(&conn, &found).map_err(String::from)?;
+    activity::record(&conn, "accounts", "Saved a PSN account.").map_err(String::from)?;
+    accounts::list(&conn).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn remove_account(state: State<'_, CoreState>, account_hex: String) -> Result<Vec<PsnAccount>, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    accounts::remove(&conn, &account_hex).map_err(String::from)?;
+    activity::record(&conn, "accounts", "Removed a PSN account.").map_err(String::from)?;
+    accounts::list(&conn).map_err(Into::into)
+}
+
+#[tauri::command]
 pub fn find_usb_accounts(path: String) -> Result<Vec<UsbAccount>, String> {
     playstation::find_usb_accounts(&path)
         .map(|accounts| {
@@ -294,6 +357,11 @@ pub fn start_console_backup(
     state: State<'_, CoreState>,
     id: String,
 ) -> Result<BackupStatus, String> {
+    if state.restore.status().map_err(String::from)?.active {
+        return Err(
+            "A restore is already running. Wait for it to finish before backing up.".into(),
+        );
+    }
     let status = {
         let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
         state.backup.start(&conn, &id).map_err(String::from)?
@@ -327,6 +395,95 @@ pub fn cancel_backup(
 pub fn list_backup_runs(state: State<'_, CoreState>) -> Result<Vec<BackupRun>, String> {
     let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
     backup::list_backup_runs(&conn).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn start_console_restore(
+    state: State<'_, CoreState>,
+    id: String,
+    path: String,
+) -> Result<RestoreStatus, String> {
+    let backup_active = state.backup.status().map_err(String::from)?.active;
+    let status = {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        state
+            .restore
+            .start(&conn, &id, &path, backup_active)
+            .map_err(String::from)?
+    };
+    if let Some(name) = status.console_name.as_deref() {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        activity::record(
+            &conn,
+            "backups",
+            &format!("Started Data Transfer restore for {name}."),
+        )
+        .map_err(String::from)?;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn restore_status(state: State<'_, CoreState>) -> Result<RestoreStatus, String> {
+    state.restore.status().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn cancel_restore(
+    state: State<'_, CoreState>,
+    generation: Option<u64>,
+) -> Result<RestoreStatus, String> {
+    state.restore.cancel(generation).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn start_save_job(
+    state: State<'_, CoreState>,
+    request: SaveJobRequest,
+) -> Result<SaveJob, String> {
+    let label = match request.operation.as_str() {
+        "inspect" => "Inspect",
+        "validate" => "Validate",
+        "decrypt" => "Decrypt",
+        "encrypt" => "Encrypt",
+        "resign" => "Re-sign",
+        "reregion" => "Change region",
+        _ => "Save job",
+    };
+    let save_name = request.save_name.clone();
+    let job = {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        state.save_jobs.start(&conn, request)?
+    };
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    activity::record(
+        &conn,
+        "processing",
+        &format!("Started {label} for {save_name}."),
+    )
+    .map_err(String::from)?;
+    Ok(job)
+}
+
+#[tauri::command]
+pub fn list_save_jobs(state: State<'_, CoreState>) -> Result<Vec<SaveJob>, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    save_jobs::list(&conn).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn cancel_save_job(state: State<'_, CoreState>, id: i64) -> Result<(), String> {
+    state.save_jobs.cancel(id)
+}
+
+#[tauri::command]
+pub fn save_job_result(
+    state: State<'_, CoreState>,
+    id: i64,
+    beside: String,
+) -> Result<String, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    save_jobs::place_output(&conn, id, &beside)
 }
 
 #[derive(serde::Serialize)]

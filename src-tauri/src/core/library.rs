@@ -6,6 +6,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::consoles;
+use super::playstation;
 use super::probe;
 use super::settings;
 use super::sfo;
@@ -27,6 +28,7 @@ pub struct LibrarySave {
     pub source: String,
     pub path: String,
     pub cover_data_url: Option<String>,
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +49,8 @@ struct ManagerSave {
     save_name: Option<String>,
     #[serde(default)]
     has_cover: Option<bool>,
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<LibrarySave>, CoreError> {
@@ -169,6 +173,7 @@ fn save_from_tree(root: &Path, dir: &Path) -> Result<LibrarySave, CoreError> {
         source: "folder".into(),
         path: dir.to_string_lossy().into_owned(),
         cover_data_url: cover,
+        account_id: folder_account_id(dir),
     })
 }
 
@@ -187,7 +192,25 @@ fn save_from_image(root: &Path, file: &Path) -> Result<LibrarySave, CoreError> {
         source: "folder".into(),
         path: file.to_string_lossy().into_owned(),
         cover_data_url: None,
+        account_id: folder_account_id(file),
     })
+}
+
+fn folder_account_id(path: &Path) -> Option<String> {
+    for ancestor in path.ancestors().skip(1).take(4) {
+        let Some(name) = ancestor.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if name.len() == 16 && name.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Some(name.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn account_id_from_raw(raw: Option<&str>) -> Option<String> {
+    let raw = raw.map(str::trim).filter(|value| !value.is_empty())?;
+    playstation::parse_account_id(raw).ok().map(|identity| identity.hex)
 }
 
 fn title_id_from(
@@ -433,6 +456,7 @@ fn append_manager_saves(conn: &Connection, saves: &mut Vec<LibrarySave>) -> Resu
                 source: format!("{}:{}", console.address, console.port),
                 path: format!("http://{}:{}/", console.address, console.port),
                 cover_data_url: cover,
+                account_id: account_id_from_raw(save.account_id.as_deref()),
             });
         }
     }
@@ -591,6 +615,35 @@ mod tests {
         assert_eq!(saves[0].title_id.as_deref(), Some("PPSA01547"));
         assert_eq!(saves[0].save_name, "SAVEDATA1");
         assert!(saves[0].cover_data_url.is_none());
+        assert!(saves[0].account_id.is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn usb_account_folder_is_kept_on_the_save() {
+        let root = temp_dir();
+        let account = root.join("7DA5D3A13D647329").join("PPSA01547");
+        fs::create_dir_all(&account).expect("account dir");
+        fs::write(account.join("sdimg_SAVEDATA1"), [0x02, 0, 0, 0, 1, 2, 3, 4]).expect("image");
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        db::migrate(&conn).expect("migrate");
+        settings::update(
+            &conn,
+            DesktopSettings {
+                library_path: Some(root.to_string_lossy().into_owned()),
+                backup_path: None,
+                ..DesktopSettings::default()
+            },
+        )
+        .expect("settings");
+        let saves = list(&conn).expect("list");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0].account_id.as_deref(), Some("7da5d3a13d647329"));
+        assert_eq!(
+            account_id_from_raw(Some("1")).as_deref(),
+            Some("0000000000000001")
+        );
+        assert!(account_id_from_raw(Some("not-an-id")).is_none());
         let _ = fs::remove_dir_all(root);
     }
 }
