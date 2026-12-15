@@ -1,0 +1,296 @@
+use tauri::State;
+
+use crate::core::CoreState;
+use crate::core::activity::{self, ActivityEvent};
+use crate::core::consoles::{self, ConsoleRecord};
+use crate::core::db;
+use crate::core::discover;
+use crate::core::library::{self, LibrarySave};
+use crate::core::pairing::{self, PairingStatus};
+use crate::core::playstation;
+use crate::core::settings::{self, DesktopSettings};
+use crate::core::status::{self, CoreStatus};
+use crate::error::CoreError;
+
+#[tauri::command]
+pub fn core_status(state: State<'_, CoreState>) -> Result<CoreStatus, String> {
+    status::snapshot(&state).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, CoreState>) -> Result<DesktopSettings, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    settings::load(&conn).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn update_settings(
+    state: State<'_, CoreState>,
+    settings: DesktopSettings,
+) -> Result<DesktopSettings, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    let saved = settings::update(&conn, settings).map_err(String::from)?;
+    let library = saved.library_path.as_deref().unwrap_or("not set");
+    let backups = saved.backup_path.as_deref().unwrap_or("not set");
+    activity::record(
+        &conn,
+        "settings",
+        &format!("Updated settings. Library: {library}. Backups: {backups}."),
+    )
+    .map_err(String::from)?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn list_activity(
+    state: State<'_, CoreState>,
+    limit: Option<u32>,
+) -> Result<Vec<ActivityEvent>, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    activity::list(&conn, limit.unwrap_or(50).clamp(1, 200)).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_library(state: State<'_, CoreState>) -> Result<Vec<LibrarySave>, String> {
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        library::list(&conn).map_err(String::from)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub fn list_consoles(state: State<'_, CoreState>) -> Result<Vec<ConsoleRecord>, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    consoles::list(&conn).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn add_console(
+    state: State<'_, CoreState>,
+    address: String,
+    port: Option<u16>,
+) -> Result<ConsoleRecord, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    let saved = consoles::add_manual(&conn, &address, port).map_err(String::from)?;
+    activity::record(
+        &conn,
+        "consoles",
+        &format!("Added console {}:{}.", saved.address, saved.port),
+    )
+    .map_err(String::from)?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn discover_consoles(state: State<'_, CoreState>) -> Result<Vec<ConsoleRecord>, String> {
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        let found = discover::scan_and_update(&conn).map_err(String::from)?;
+        let running = found
+            .iter()
+            .filter(|console| console.engine_running)
+            .count();
+        activity::record(
+            &conn,
+            "consoles",
+            &format!("Network scan finished. {running} Velocity manager(s) answered."),
+        )
+        .map_err(String::from)?;
+        Ok(found)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn refresh_consoles(state: State<'_, CoreState>) -> Result<Vec<ConsoleRecord>, String> {
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        consoles::refresh_registered(&conn).map_err(String::from)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub fn probe_console(state: State<'_, CoreState>, id: String) -> Result<ConsoleRecord, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    consoles::probe_id(&conn, &id).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn forget_console(state: State<'_, CoreState>, id: String) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    let current = consoles::list(&conn)
+        .map_err(String::from)?
+        .into_iter()
+        .find(|console| console.id == id)
+        .or_else(|| {
+            consoles::list_all(&conn)
+                .ok()?
+                .into_iter()
+                .find(|console| console.id == id)
+        });
+    consoles::forget(&conn, &id).map_err(String::from)?;
+    if let Some(console) = current {
+        activity::record(
+            &conn,
+            "consoles",
+            &format!("Removed console {}:{}.", console.address, console.port),
+        )
+        .map_err(String::from)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn discover_playstations(
+    state: State<'_, CoreState>,
+) -> Result<Vec<ConsoleRecord>, String> {
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        let found = discover::apply_playstation_search(&conn).map_err(String::from)?;
+        activity::record(
+            &conn,
+            "consoles",
+            &format!("PlayStation search finished. {found} console(s) answered."),
+        )
+        .map_err(String::from)?;
+        consoles::list(&conn).map_err(String::from)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn add_playstation(
+    state: State<'_, CoreState>,
+    address: String,
+) -> Result<ConsoleRecord, String> {
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        let saved = consoles::add_playstation(&conn, &address).map_err(String::from)?;
+        activity::record(
+            &conn,
+            "consoles",
+            &format!("Saved PlayStation {}.", saved.address),
+        )
+        .map_err(String::from)?;
+        Ok(saved)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub fn find_usb_accounts(path: String) -> Result<Vec<UsbAccount>, String> {
+    playstation::find_usb_accounts(&path)
+        .map(|accounts| {
+            accounts
+                .into_iter()
+                .map(|account| UsbAccount {
+                    hint: playstation::account_hint(&account.decimal),
+                    hex: account.hex,
+                })
+                .collect()
+        })
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn link_console(
+    state: State<'_, CoreState>,
+    id: String,
+    account_id: Option<String>,
+    usb_path: Option<String>,
+    usb_account: Option<String>,
+) -> Result<ConsoleRecord, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    let saved = consoles::link_playstation(
+        &conn,
+        &id,
+        account_id.as_deref(),
+        usb_path.as_deref(),
+        usb_account.as_deref(),
+    )
+    .map_err(String::from)?;
+    activity::record(
+        &conn,
+        "consoles",
+        &format!("Linked PlayStation {}.", saved.name),
+    )
+    .map_err(String::from)?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn start_pairing(state: State<'_, CoreState>, id: String) -> Result<PairingStatus, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    let status = state.pairing.start(&conn, &id).map_err(String::from)?;
+    if let Some(name) = status.console_name.as_deref() {
+        activity::record(
+            &conn,
+            "consoles",
+            &format!("Started pairing network service for {name}."),
+        )
+        .map_err(String::from)?;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn pairing_status(state: State<'_, CoreState>) -> Result<pairing::PairingStatus, String> {
+    commit_captured_pairing(&state)?;
+    state.pairing.status().map_err(Into::into)
+}
+
+/// Save an identifier the pairing listener read, and note it in the activity log.
+fn commit_captured_pairing(state: &State<'_, CoreState>) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    if let Some(saved) = state.pairing.commit_pending(&conn).map_err(String::from)? {
+        activity::record(
+            &conn,
+            "consoles",
+            &format!("Paired PlayStation {} from Data Transfer.", saved.name),
+        )
+        .map_err(String::from)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_pairing(
+    state: State<'_, CoreState>,
+    generation: Option<u64>,
+) -> Result<pairing::PairingStatus, String> {
+    // A capture that landed just before the cancel still gets saved.
+    commit_captured_pairing(&state)?;
+    state.pairing.cancel(generation).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn unpair_console(state: State<'_, CoreState>, id: String) -> Result<ConsoleRecord, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    let saved = consoles::unpair_playstation(&conn, &id).map_err(String::from)?;
+    activity::record(
+        &conn,
+        "consoles",
+        &format!("Forgot pairing for PlayStation {}.", saved.name),
+    )
+    .map_err(String::from)?;
+    Ok(saved)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbAccount {
+    pub hint: String,
+    pub hex: String,
+}
