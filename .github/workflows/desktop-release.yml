@@ -11,17 +11,20 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             artifact: macos-arm64
-          - os: macos-14
+          - os: macos-15-intel
             artifact: macos-x64
-            target: x86_64-apple-darwin
           - os: windows-latest
             artifact: windows-x64
           - os: ubuntu-22.04
@@ -44,27 +47,14 @@ jobs:
       - name: Build Desktop
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/velocity-desktop-target
-          TAURI_TARGET: ${{ matrix.target }}
-        run: |
-          if [ -n "$TAURI_TARGET" ]; then
-            rustup target add "$TAURI_TARGET"
-            npm run desktop:build -- --target "$TAURI_TARGET"
-          else
-            npm run desktop:build
-          fi
+        run: npm run desktop:build
       - name: Collect installers
-        shell: bash
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/velocity-desktop-target
-          TAURI_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
-          if [ -n "$TAURI_TARGET" ]; then
-            BUNDLE="$CARGO_TARGET_DIR/$TAURI_TARGET/release/bundle"
-          else
-            BUNDLE="$CARGO_TARGET_DIR/release/bundle"
-          fi
+          BUNDLE="$CARGO_TARGET_DIR/release/bundle"
           OUT="$GITHUB_WORKSPACE/dist/desktop"
           mkdir -p "$OUT"
           copy_one() {
