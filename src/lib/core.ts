@@ -3,6 +3,8 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import type {
   ActivityEvent,
+  BackupRun,
+  BackupStatus,
   ConsoleRecord,
   CoreStatus,
   DesktopSettings,
@@ -104,6 +106,22 @@ export async function pairingStatus(): Promise<PairingStatus> {
 
 export async function cancelPairingService(generation?: number): Promise<PairingStatus> {
   return invoke<PairingStatus>('cancel_pairing', { generation })
+}
+
+export async function startConsoleBackup(id: string): Promise<BackupStatus> {
+  return invoke<BackupStatus>('start_console_backup', { id })
+}
+
+export async function backupStatus(): Promise<BackupStatus> {
+  return invoke<BackupStatus>('backup_status')
+}
+
+export async function cancelBackup(generation?: number): Promise<BackupStatus> {
+  return invoke<BackupStatus>('cancel_backup', { generation })
+}
+
+export async function listBackupRuns(): Promise<BackupRun[]> {
+  return invoke<BackupRun[]>('list_backup_runs')
 }
 
 export async function openConsoleDashboard(

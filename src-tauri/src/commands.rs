@@ -6,6 +6,7 @@ use crate::core::consoles::{self, ConsoleRecord};
 use crate::core::db;
 use crate::core::discover;
 use crate::core::library::{self, LibrarySave};
+use crate::core::backup::{self, BackupRun, BackupStatus};
 use crate::core::pairing::{self, PairingStatus};
 use crate::core::playstation;
 use crate::core::settings::{self, DesktopSettings};
@@ -286,6 +287,46 @@ pub fn unpair_console(state: State<'_, CoreState>, id: String) -> Result<Console
     )
     .map_err(String::from)?;
     Ok(saved)
+}
+
+#[tauri::command]
+pub fn start_console_backup(
+    state: State<'_, CoreState>,
+    id: String,
+) -> Result<BackupStatus, String> {
+    let status = {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        state.backup.start(&conn, &id).map_err(String::from)?
+    };
+    if let Some(name) = status.console_name.as_deref() {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        activity::record(
+            &conn,
+            "backups",
+            &format!("Started Data Transfer backup for {name}."),
+        )
+        .map_err(String::from)?;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn backup_status(state: State<'_, CoreState>) -> Result<BackupStatus, String> {
+    state.backup.status().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn cancel_backup(
+    state: State<'_, CoreState>,
+    generation: Option<u64>,
+) -> Result<BackupStatus, String> {
+    state.backup.cancel(generation).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn list_backup_runs(state: State<'_, CoreState>) -> Result<Vec<BackupRun>, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    backup::list_backup_runs(&conn).map_err(Into::into)
 }
 
 #[derive(serde::Serialize)]

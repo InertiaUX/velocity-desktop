@@ -4,20 +4,22 @@
 //! PlayStation claims the job, derives the keys on the console, and posts
 //! the result. Desktop reads that result. It does not open the console
 //! helper port for this path.
+//!
+//! After submit, Desktop keeps polling that job until a worker answers or the
+//! pairing popup is closed.
 
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use super::pairing_dt::SessionKeys;
 
-const POLL_WAIT: Duration = Duration::from_secs(25);
 const POLL_STEP: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub struct ApiKeyRequest {
     pub url: String,
-    pub token: String,
     pub address: String,
     pub host_id: Option<String>,
 }
@@ -25,6 +27,7 @@ pub struct ApiKeyRequest {
 #[derive(Debug, Deserialize)]
 struct SubmitReply {
     job_id: String,
+    read_token: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,7 +46,11 @@ pub fn derive_via_api(
     request: &ApiKeyRequest,
     client_value: &[u8; 16],
     server_value: &[u8; 16],
+    stop: &AtomicBool,
 ) -> Result<SessionKeys, String> {
+    if stop.load(Ordering::SeqCst) {
+        return Err("Pairing cancelled.".into());
+    }
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(8))
         .https_only(false)
@@ -61,28 +68,29 @@ pub fn derive_via_api(
     }
     let submitted = client
         .post(format!("{}/v1/jobs", request.url.trim_end_matches('/')))
-        .bearer_auth(&request.token)
         .json(&body)
         .send()
         .map_err(|_| "Velocity could not reach the pairing API.".to_string())?;
-    if submitted.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("The Velocity API rejected the pairing token.".into());
-    }
     if !submitted.status().is_success() {
         return Err("The Velocity API did not accept the pairing job.".into());
     }
     let submitted: SubmitReply = submitted
         .json()
         .map_err(|_| "The Velocity API pairing reply was not valid.".to_string())?;
-    let deadline = Instant::now() + POLL_WAIT;
-    while Instant::now() < deadline {
+    if submitted.read_token.is_empty() {
+        return Err("The Velocity API pairing reply was not valid.".into());
+    }
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err("Pairing cancelled.".into());
+        }
         let reply = client
             .get(format!(
                 "{}/v1/jobs/{}/result",
                 request.url.trim_end_matches('/'),
                 submitted.job_id
             ))
-            .bearer_auth(&request.token)
+            .bearer_auth(&submitted.read_token)
             .send()
             .map_err(|_| "Velocity could not read the pairing job.".to_string())?;
         if !reply.status().is_success() {
@@ -106,9 +114,16 @@ pub fn derive_via_api(
             .result
             .as_ref()
             .and_then(|result| result.state.as_deref());
-        std::thread::sleep(POLL_STEP);
+        let mut waited = Duration::ZERO;
+        while waited < POLL_STEP {
+            if stop.load(Ordering::SeqCst) {
+                return Err("Pairing cancelled.".into());
+            }
+            let step = Duration::from_millis(50);
+            std::thread::sleep(step);
+            waited += step;
+        }
     }
-    Err("No velocity-engine worker answered the pairing job in time.".into())
 }
 
 pub fn keys_from_hex(hex: &str) -> Result<SessionKeys, String> {
@@ -117,20 +132,9 @@ pub fn keys_from_hex(hex: &str) -> Result<SessionKeys, String> {
     if bytes.len() != 40 {
         return Err("The pairing job keys were not valid.".into());
     }
-    let mut send_key = [0u8; 16];
-    let mut recv_key = [0u8; 16];
-    let mut send_nonce = [0u8; 4];
-    let mut recv_nonce = [0u8; 4];
-    send_key.copy_from_slice(&bytes[0..16]);
-    recv_key.copy_from_slice(&bytes[16..32]);
-    send_nonce.copy_from_slice(&bytes[32..36]);
-    recv_nonce.copy_from_slice(&bytes[36..40]);
-    Ok(SessionKeys {
-        send_key,
-        recv_key,
-        send_nonce,
-        recv_nonce,
-    })
+    let mut blob = [0u8; 40];
+    blob.copy_from_slice(&bytes);
+    Ok(SessionKeys::from_helper_blob(&blob))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

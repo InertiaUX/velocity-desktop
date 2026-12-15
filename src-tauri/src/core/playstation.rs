@@ -14,9 +14,12 @@ use crate::error::CoreError;
 pub const DDP_PORT_REMOTE: u16 = 9302;
 pub const DDP_PORT_TRANSFER: u16 = 1006;
 pub const DDP_VERSION_PS5: &str = "00030010";
+/// Data Transfer DDP version used for SRCH/LAUNCH4 on UDP 1006.
+pub const DDP_VERSION_TRANSFER: &str = "00030000";
 
 const SEARCH_WAIT: Duration = Duration::from_millis(1600);
 const PROBE_WAIT: Duration = Duration::from_millis(900);
+const TRANSFER_LAUNCH_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaystationSighting {
@@ -27,7 +30,16 @@ pub struct PlaystationSighting {
     pub host_type: Option<String>,
     pub firmware: Option<String>,
     pub firmware_label: Option<String>,
+    pub host_request_port: Option<u16>,
     pub standby: bool,
+}
+
+/// Result of waking a PlayStation for a Data Transfer download session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferLaunch {
+    pub request_port: u16,
+    pub host_id: Option<String>,
+    pub firmware: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +50,114 @@ pub struct AccountIdentity {
 
 pub fn search_payload() -> Vec<u8> {
     format!("SRCH * HTTP/1.1\ndevice-discovery-protocol-version:{DDP_VERSION_PS5}\n").into_bytes()
+}
+
+pub fn transfer_search_payload() -> Vec<u8> {
+    format!("SRCH * HTTP/1.1\ndevice-discovery-protocol-version:{DDP_VERSION_TRANSFER}\n")
+        .into_bytes()
+}
+
+pub fn transfer_launch_payload() -> Vec<u8> {
+    format!("LAUNCH4 * HTTP/1.1\ndevice-discovery-protocol-version:{DDP_VERSION_TRANSFER}\n")
+        .into_bytes()
+}
+
+pub fn transfer_wakeup_payload() -> Vec<u8> {
+    b"WAKEUP * HTTP/1.1\n".to_vec()
+}
+
+/// Probe the console on UDP 1006 and send LAUNCH4 so it opens Data Transfer ports.
+///
+/// Download sessions connect as a client to the console on TCP 1004/1005. Without
+/// this wake step the command port stays closed and TCP connect fails with
+/// connection refused. SRCH may advertise a different host-request-port; download
+/// still uses 1004 like the public Data Transfer client path.
+pub fn launch_data_transfer(ip: Ipv4Addr) -> Result<TransferLaunch, CoreError> {
+    if !allowed_address(ip) {
+        return Err(CoreError::InvalidConsole(
+            "Only loopback, private, or link-local addresses can be backed up.".into(),
+        ));
+    }
+    let socket = bind_search_socket()?;
+    socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let dest_transfer = SocketAddr::from((ip, DDP_PORT_TRANSFER));
+    let dest_remote = SocketAddr::from((ip, DDP_PORT_REMOTE));
+
+    // Rest-mode consoles answer SRCH but leave TCP 1004 closed until WAKEUP + LAUNCH4.
+    send_wakeup(&socket, dest_remote, dest_transfer);
+
+    let discovery = discover_awake(&socket, ip, dest_transfer)?;
+    let _ = socket.send_to(&transfer_launch_payload(), dest_transfer);
+    let launch_reply = wait_for_http_reply(&socket, ip, TRANSFER_LAUNCH_WAIT)?;
+    if let Some(ref reply) = launch_reply {
+        if reply.starts_with("HTTP/1.1 620") {
+            // Rest-mode replies are common. WAKEUP can still open TCP 1004.
+            send_wakeup(&socket, dest_remote, dest_transfer);
+            std::thread::sleep(Duration::from_secs(2));
+            let _ = socket.send_to(&transfer_launch_payload(), dest_transfer);
+            let _ = wait_for_http_reply(&socket, ip, TRANSFER_LAUNCH_WAIT)?;
+        } else if !(reply.starts_with("HTTP/1.1 200")) {
+            return Err(CoreError::InvalidConsole(
+                "The PlayStation rejected the Data Transfer launch.".into(),
+            ));
+        }
+    }
+
+    let sighting = parse_reply(discovery.as_bytes(), ip, DDP_PORT_TRANSFER);
+    Ok(TransferLaunch {
+        request_port: 1004,
+        host_id: sighting.as_ref().and_then(|value| value.host_id.clone()),
+        firmware: sighting.as_ref().and_then(|value| value.firmware.clone()),
+    })
+}
+
+fn send_wakeup(socket: &UdpSocket, dest_remote: SocketAddr, dest_transfer: SocketAddr) {
+    let payload = transfer_wakeup_payload();
+    let _ = socket.send_to(&payload, dest_remote);
+    let _ = socket.send_to(&payload, dest_transfer);
+}
+
+fn discover_awake(
+    socket: &UdpSocket,
+    ip: Ipv4Addr,
+    dest_transfer: SocketAddr,
+) -> Result<String, CoreError> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut last = None;
+    while Instant::now() < deadline {
+        let _ = socket.send_to(&transfer_search_payload(), dest_transfer);
+        if let Some(discovery) = wait_for_http_reply(socket, ip, Duration::from_secs(2))? {
+            last = Some(discovery.clone());
+            if discovery.starts_with("HTTP/1.1 200") {
+                return Ok(discovery);
+            }
+            if discovery.starts_with("HTTP/1.1 620") {
+                send_wakeup(
+                    socket,
+                    SocketAddr::from((ip, DDP_PORT_REMOTE)),
+                    dest_transfer,
+                );
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            return Err(CoreError::InvalidConsole(
+                "The PlayStation rejected Data Transfer discovery.".into(),
+            ));
+        }
+    }
+    if last
+        .as_deref()
+        .is_some_and(|text| text.starts_with("HTTP/1.1 620"))
+    {
+        return Err(CoreError::InvalidConsole(
+            "The PlayStation is in rest mode. Wake it to the home screen, then try backup again."
+                .into(),
+        ));
+    }
+    Err(CoreError::InvalidConsole(
+        "The PlayStation did not answer Data Transfer discovery. Leave it awake on this network."
+            .into(),
+    ))
 }
 
 pub fn search_network() -> Result<Vec<PlaystationSighting>, CoreError> {
@@ -83,6 +203,7 @@ pub fn parse_reply(raw: &[u8], address: Ipv4Addr, port: u16) -> Option<Playstati
     let mut host_name = None;
     let mut host_type = None;
     let mut firmware = None;
+    let mut host_request_port = None;
     for line in lines {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -97,6 +218,7 @@ pub fn parse_reply(raw: &[u8], address: Ipv4Addr, port: u16) -> Option<Playstati
             "host-name" => host_name = Some(value.to_string()),
             "host-type" => host_type = Some(value.to_string()),
             "system-version" => firmware = Some(value.to_string()),
+            "host-request-port" => host_request_port = value.parse::<u16>().ok(),
             _ => {}
         }
     }
@@ -116,8 +238,49 @@ pub fn parse_reply(raw: &[u8], address: Ipv4Addr, port: u16) -> Option<Playstati
         host_type,
         firmware_label: firmware.as_deref().and_then(format_firmware),
         firmware,
+        host_request_port,
         standby: code == 620,
     })
+}
+
+pub fn parse_host_request_port(raw: &str) -> Option<u16> {
+    for line in raw.split(['\n', '\r']).filter(|line| !line.is_empty()) {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("host-request-port") {
+            return value.trim().parse::<u16>().ok();
+        }
+    }
+    None
+}
+
+fn wait_for_http_reply(
+    socket: &UdpSocket,
+    expected: Ipv4Addr,
+    wait: Duration,
+) -> Result<Option<String>, CoreError> {
+    let deadline = Instant::now() + wait;
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        match socket.recv_from(&mut buf) {
+            Ok((len, from)) => {
+                if from.ip() != std::net::IpAddr::V4(expected) {
+                    continue;
+                }
+                if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+                    if text.starts_with("HTTP/1.1") {
+                        return Ok(Some(text.to_string()));
+                    }
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(err) => return Err(CoreError::Io(err)),
+        }
+    }
+    Ok(None)
 }
 
 pub fn parse_account_id(input: &str) -> Result<AccountIdentity, CoreError> {
@@ -333,7 +496,13 @@ mod tests {
         assert_eq!(sighting.host_id.as_deref(), Some("A1B2C3D4E5F6"));
         assert_eq!(sighting.host_name.as_deref(), Some("Living Room"));
         assert_eq!(sighting.firmware_label.as_deref(), Some("14.40.00.05"));
+        assert_eq!(sighting.host_request_port, Some(997));
+        assert_eq!(parse_host_request_port(std::str::from_utf8(raw).unwrap()), Some(997));
         assert!(!sighting.standby);
+        let launch = transfer_launch_payload();
+        assert!(std::str::from_utf8(&launch).unwrap().starts_with("LAUNCH4 * HTTP/1.1"));
+        let wakeup = transfer_wakeup_payload();
+        assert_eq!(std::str::from_utf8(&wakeup).unwrap(), "WAKEUP * HTTP/1.1\n");
     }
 
     #[test]

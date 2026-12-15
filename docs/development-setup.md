@@ -59,6 +59,13 @@ A debug macOS app bundle:
 npx tauri build --debug --bundles app
 ```
 
+A release installer, built on the local disk:
+
+```bash
+export CARGO_TARGET_DIR="$HOME/.cache/velocity-desktop/target"
+../../scripts/package-desktop.sh
+```
+
 ## What this foundation includes
 
 - Tauri 2 window named Velocity

@@ -16,12 +16,11 @@ Returns:
 {
   "libraryPath": null,
   "backupPath": null,
-  "pairingApiUrl": "https://api.vty.dev",
-  "pairingApiTokenSet": false
+  "pairingApiUrl": "https://api.vty.dev"
 }
 ```
 
-`pairingApiUrl` is the Velocity API used for pairing-key jobs. The default is `https://api.vty.dev`. HTTPS is required, except loopback HTTP for a local broker. `pairingApiToken` is write-only. Status reports `pairingApiTokenSet` and never returns the token. An empty token string clears the saved token.
+`pairingApiUrl` is the Velocity API used for pairing-key jobs. The default is `https://api.vty.dev`. HTTPS is required, except loopback HTTP for a local broker. Desktop does not store a submit token. A pairing job returns a one-time read token that Desktop keeps in memory until that result is read.
 
 ## `update_settings`
 
@@ -69,7 +68,7 @@ Pairs a saved PlayStation with a decimal account ID, a 16-hex account ID, or a U
 
 ## `start_pairing`
 
-Starts the pairing network service for one saved PlayStation on macOS, Windows, or Linux. The service listens on the local pairing ports, advertises Velocity Pairing to that console, and waits for its search and command connection. After that console connects, Desktop runs the pairing handshake and keeps the popup on the wait step. Desktop submits a `pairing-keys` job to the Velocity API and waits for a velocity-engine worker for that PlayStation to return the session keys. It then reads the pairing identifier from the console's encrypted request. Search, connect, or a handshake start does not save pairing. The popup marks the console paired only after a pairing identifier or PSN account is saved.
+Starts the pairing network service for one saved PlayStation on macOS, Windows, or Linux. The service listens on the local pairing ports, advertises Velocity Pairing to that console, and waits for its search and command connection. After that console connects, Desktop runs the pairing handshake and keeps the popup on the wait step. Desktop first asks a LAN Velocity key helper when one is reachable, then submits a `pairing-keys` job to the Velocity API and keeps polling until an enrolled worker returns the session keys, or until the popup is closed. That helper or worker can be on another jailbroken PlayStation. It then reads the pairing identifier from the console's encrypted request. Search, connect, or a handshake start does not save pairing. The popup marks the console paired only after a pairing identifier or PSN account is saved.
 
 ## `pairing_status`
 

@@ -32,6 +32,8 @@ pub struct PairingStatus {
     pub console_name: Option<String>,
     pub search_seen: bool,
     pub connected: bool,
+    /// True after the Velocity API returned session keys for this connection.
+    pub api_ready: bool,
     pub paired: bool,
     pub message: String,
     pub error: Option<String>,
@@ -46,6 +48,7 @@ impl Default for PairingStatus {
             console_name: None,
             search_seen: false,
             connected: false,
+            api_ready: false,
             paired: false,
             message: "Pairing is not running.".into(),
             error: None,
@@ -221,6 +224,7 @@ impl PairingRuntime {
                 console_name: Some(console.name.clone()),
                 search_seen: false,
                 connected: false,
+                api_ready: false,
                 paired: false,
                 message: format!(
                     "Waiting for {} to find Velocity Pairing on this computer.",
@@ -274,10 +278,10 @@ impl PairingRuntime {
         };
         if let Some(session) = session {
             session.stop.store(true, Ordering::SeqCst);
-            if let Ok(mut thread) = session.thread.lock()
-                && let Some(handle) = thread.take()
-            {
-                let _ = handle.join();
+            // Drop without joining so cancel stays responsive while the listener
+            // is waiting on discovery, handshake, or an API key poll.
+            if let Ok(mut thread) = session.thread.lock() {
+                drop(thread.take());
             }
         }
         Ok(())
@@ -316,10 +320,11 @@ fn run_listener(
             Ok((stream, from)) if from.ip() == std::net::IpAddr::V4(ps5_ip) => {
                 set_status(&session, |status| {
                     status.connected = true;
+                    status.api_ready = false;
                     status.message =
                         "The PS5 connected. Waiting for a velocity-engine worker through the Velocity API.".into();
                 });
-                match finish_pairing_handshake(stream, &session.stop, key_source.as_deref()) {
+                match finish_pairing_handshake(&session, stream, key_source.as_deref()) {
                     Ok(prefix) => {
                         if let Ok(mut captured) = session.captured.lock() {
                             *captured = Some(prefix);
@@ -378,10 +383,11 @@ fn run_listener(
 /// saved pairing: the identifier has to decrypt and authenticate with keys
 /// from a Velocity key source.
 fn finish_pairing_handshake(
+    session: &PairingSession,
     mut stream: TcpStream,
-    stop: &AtomicBool,
     key_source: Option<&dyn KeySource>,
 ) -> Result<String, String> {
+    let stop = &session.stop;
     stream
         .set_nonblocking(false)
         .map_err(|err| err.to_string())?;
@@ -407,32 +413,174 @@ fn finish_pairing_handshake(
     let client_value = pairing_dt::client_value(&client_hello);
 
     let key_source = key_source.ok_or_else(|| {
-        "Velocity has no pairing API token, so the identifier stayed unread. Save the API submit token in Settings, or save the PSN account to finish pairing."
-            .to_string()
+        "Velocity could not read the pairing identifier from this console.".to_string()
     })?;
-    let keys = key_source.derive(&client_value, &server_value)?;
-    let prefix = pairing_dt::capture_pairing_identifier(&mut stream, &keys, stop, HANDSHAKE_WAIT)?;
+
+    // Keep reading the PS5 connection while the Velocity API job runs so the
+    // power request is not lost if the console sends it before keys return.
+    let stash = Arc::new(Mutex::new(Vec::new()));
+    let stash_stop = Arc::new(AtomicBool::new(false));
+    let stash_thread = match stream.try_clone() {
+        Ok(mut peek) => {
+            let stash = Arc::clone(&stash);
+            let stash_stop = Arc::clone(&stash_stop);
+            Some(thread::spawn(move || {
+                let _ = peek.set_read_timeout(Some(Duration::from_millis(50)));
+                let mut chunk = [0u8; 2048];
+                while !stash_stop.load(Ordering::SeqCst) {
+                    match peek.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Ok(mut buf) = stash.lock() {
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::WouldBlock
+                                || err.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
+                    }
+                }
+            }))
+        }
+        Err(_) => None,
+    };
+
+    let keys = match key_source.derive(&client_value, &server_value, stop) {
+        Ok(keys) => keys,
+        Err(err) => {
+            stash_stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = stash_thread {
+                let _ = handle.join();
+            }
+            return Err(err);
+        }
+    };
+    stash_stop.store(true, Ordering::SeqCst);
+    if let Some(handle) = stash_thread {
+        let _ = handle.join();
+    }
+    set_status(session, |status| {
+        status.api_ready = true;
+        status.message =
+            "Velocity API returned the pairing keys. Reading the identifier from the PS5.".into();
+    });
+
+    let stashed = stash
+        .lock()
+        .map(|buf| buf.clone())
+        .unwrap_or_default();
+    let mut input = pairing_dt::PrefixedReader::new(stashed, &mut stream);
+    let prefix = pairing_dt::capture_pairing_identifier(
+        &mut input,
+        &keys,
+        stop,
+        Duration::from_secs(180),
+    )?;
     Ok(pairing_dt::prefix_to_hex(&prefix))
 }
 
-/// Pairing asks the Velocity API. A velocity-engine worker claims the job
-/// and returns the session keys. Desktop does not open the console helper.
+/// Key source for Data Transfer sessions (pairing capture and backup).
+pub fn key_source_for_console(
+    conn: &Connection,
+    console: &ConsoleRecord,
+) -> Result<Option<Box<dyn KeySource>>, CoreError> {
+    key_source_for(conn, console)
+}
+
+/// Prefer a LAN Velocity key helper, then the Velocity API.
+///
+/// One public pairing flow asks a nearby oracle over TCP after
+/// the handshake. A velocity-engine helper on the LAN is that fast hop. The
+/// API remains the path when no helper answers.
 fn key_source_for(
     conn: &Connection,
     console: &ConsoleRecord,
 ) -> Result<Option<Box<dyn KeySource>>, CoreError> {
-    let Some(token) = settings::pairing_api_token(conn)? else {
-        return Ok(None);
-    };
+    let mut sources: Vec<Box<dyn KeySource>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(addr) = settings::pairing_key_helper(conn)? {
+        let key = addr.to_string();
+        if seen.insert(key) {
+            sources.push(Box::new(pairing_dt::VelocityKeyHelper {
+                addr: std::net::SocketAddr::V4(addr),
+                timeout: Duration::from_secs(2),
+            }));
+        }
+    }
+
+    for row in consoles::list_all(conn)? {
+        if !row.engine_running {
+            continue;
+        }
+        let Ok(ip) = row.address.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !allowed_address(ip) {
+            continue;
+        }
+        // Default resident helper port. Probe confirms derive when the helper
+        // is up; a short connect failure just falls through to the next source.
+        let helper = std::net::SocketAddr::from((ip, 8887));
+        let key = helper.to_string();
+        if !seen.insert(key) {
+            continue;
+        }
+        // Prefer a helper on the PlayStation being paired, then any other
+        // jailbroken engine on the LAN.
+        let helper_source = pairing_dt::VelocityKeyHelper {
+            addr: helper,
+            timeout: Duration::from_secs(2),
+        };
+        if row.address == console.address {
+            sources.insert(0, Box::new(helper_source));
+        } else {
+            sources.push(Box::new(helper_source));
+        }
+    }
+
     let url = settings::pairing_api_url(conn)?;
-    Ok(Some(Box::new(ApiKeySource {
+    sources.push(Box::new(ApiKeySource {
         request: ApiKeyRequest {
             url,
-            token,
             address: console.address.clone(),
             host_id: console.host_id.clone(),
         },
-    })))
+    }));
+
+    Ok(Some(Box::new(ChainKeySource { sources })))
+}
+
+struct ChainKeySource {
+    sources: Vec<Box<dyn KeySource>>,
+}
+
+impl KeySource for ChainKeySource {
+    fn derive(
+        &self,
+        client_value: &[u8; 16],
+        server_value: &[u8; 16],
+        stop: &AtomicBool,
+    ) -> Result<SessionKeys, String> {
+        let mut last_err = String::from(
+            "Velocity could not get pairing keys from a LAN helper or the Velocity API.",
+        );
+        for source in &self.sources {
+            if stop.load(Ordering::SeqCst) {
+                return Err("Pairing cancelled.".into());
+            }
+            match source.derive(client_value, server_value, stop) {
+                Ok(keys) => return Ok(keys),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn label(&self) -> String {
+        "Velocity pairing key sources".into()
+    }
 }
 
 struct ApiKeySource {
@@ -444,8 +592,9 @@ impl KeySource for ApiKeySource {
         &self,
         client_value: &[u8; 16],
         server_value: &[u8; 16],
+        stop: &AtomicBool,
     ) -> Result<SessionKeys, String> {
-        pairing_api::derive_via_api(&self.request, client_value, server_value)
+        pairing_api::derive_via_api(&self.request, client_value, server_value, stop)
     }
 
     fn label(&self) -> String {
@@ -597,6 +746,7 @@ mod tests {
                 host_type: Some("PS5".into()),
                 firmware: Some("14400005".into()),
                 firmware_label: Some("14.40.00.05".into()),
+                host_request_port: Some(1004),
                 standby: false,
             },
             "test",
@@ -700,7 +850,11 @@ mod tests {
             &self,
             _client_value: &[u8; 16],
             _server_value: &[u8; 16],
+            stop: &AtomicBool,
         ) -> Result<pairing_dt::SessionKeys, String> {
+            if stop.load(Ordering::SeqCst) {
+                return Err("Pairing cancelled.".into());
+            }
             Ok(self.0.clone())
         }
 

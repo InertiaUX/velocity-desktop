@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { BackupWizard } from '../components/BackupWizard'
 import { ConsoleArt } from '../components/ConsoleArt'
 import { EmptyState } from '../components/EmptyState'
 import { PairWizard } from '../components/PairWizard'
@@ -65,6 +66,7 @@ export function ConsolesPage() {
   const [usbAccounts, setUsbAccounts] = useState<UsbAccount[]>([])
   const [usbChoice, setUsbChoice] = useState('')
   const [pairingId, setPairingId] = useState<string | null>(null)
+  const [backupId, setBackupId] = useState<string | null>(null)
 
   const selected = useMemo(
     () => consoles.find((console) => console.id === selectedId) ?? null,
@@ -73,6 +75,10 @@ export function ConsolesPage() {
   const pairingConsole = useMemo(
     () => consoles.find((console) => console.id === pairingId) ?? null,
     [consoles, pairingId],
+  )
+  const backupConsole = useMemo(
+    () => consoles.find((console) => console.id === backupId) ?? null,
+    [consoles, backupId],
   )
 
   async function run(kind: string, work: () => Promise<void>) {
@@ -260,6 +266,16 @@ export function ConsolesPage() {
                       Pair
                     </button>
                   ) : null}
+                  {console.kind === 'playstation' && console.linkState === 'linked' ? (
+                    <button
+                      className="btn btn-small"
+                      type="button"
+                      disabled={!runtime || busy !== null}
+                      onClick={() => setBackupId(console.id)}
+                    >
+                      Backup all
+                    </button>
+                  ) : null}
                   <button
                     className="btn btn-small"
                     type="button"
@@ -358,21 +374,31 @@ export function ConsolesPage() {
             <div className="pair-panel">
               <p className="muted">
                 This PS5 is paired on this computer
-                {selected.pairedAt ? ` · ${selected.pairedAt}` : ''}. Later save
-                transfer will use this pairing. Save transfer is not built yet.
+                {selected.pairedAt ? ` · ${selected.pairedAt}` : ''}. Backup all
+                copies encrypted saves over Data Transfer into your backup folder.
               </p>
-              <button
-                className="btn btn-small"
-                type="button"
-                disabled={!runtime || busy !== null}
-                onClick={() =>
-                  void run(`unpair-${selected.id}`, async () => {
-                    await unpairConsole(selected.id)
-                  })
-                }
-              >
-                {busy === `unpair-${selected.id}` ? 'Forgetting…' : 'Forget pairing'}
-              </button>
+              <div className="console-tile-actions">
+                <button
+                  className="btn btn-small"
+                  type="button"
+                  disabled={!runtime || busy !== null}
+                  onClick={() => setBackupId(selected.id)}
+                >
+                  Backup all saves
+                </button>
+                <button
+                  className="btn btn-small"
+                  type="button"
+                  disabled={!runtime || busy !== null}
+                  onClick={() =>
+                    void run(`unpair-${selected.id}`, async () => {
+                      await unpairConsole(selected.id)
+                    })
+                  }
+                >
+                  {busy === `unpair-${selected.id}` ? 'Forgetting…' : 'Forget pairing'}
+                </button>
+              </div>
             </div>
           ) : (
             <div className="pair-panel">
@@ -432,6 +458,18 @@ export function ConsolesPage() {
           }
           onClose={() => {
             setPairingId(null)
+            void refresh()
+          }}
+        />
+      ) : null}
+
+      {backupConsole && backupConsole.kind === 'playstation' && backupConsole.linkState === 'linked' ? (
+        <BackupWizard
+          key={backupConsole.id}
+          console={backupConsole}
+          runtime={Boolean(runtime)}
+          onClose={() => {
+            setBackupId(null)
             void refresh()
           }}
         />

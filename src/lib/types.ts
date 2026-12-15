@@ -3,8 +3,6 @@ export type DesktopSettings = {
   backupPath: string | null
   pairingKeyHelper?: string | null
   pairingApiUrl?: string | null
-  pairingApiToken?: string
-  pairingApiTokenSet?: boolean
 }
 
 export type CoreStatus = {
@@ -74,6 +72,7 @@ export type PairingStatus = {
   consoleName: string | null
   searchSeen: boolean
   connected: boolean
+  apiReady: boolean
   paired: boolean
   message: string
   error: string | null
@@ -89,4 +88,26 @@ export type LibrarySave = {
   source: string
   path: string
   coverDataUrl: string | null
+}
+
+export type BackupStatus = {
+  active: boolean
+  consoleId: string | null
+  consoleName: string | null
+  phase: string
+  currentEntryId: number | null
+  completedEntries: number
+  totalEntries: number
+  bytesWritten: number
+  outputDir: string | null
+  error: string | null
+  done: boolean
+  generation: number
+}
+
+export type BackupRun = {
+  consoleId: string
+  stamp: string
+  path: string
+  hasManifest: boolean
 }
