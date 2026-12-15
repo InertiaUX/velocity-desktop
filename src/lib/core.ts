@@ -5,7 +5,10 @@ import type {
   ActivityEvent,
   BackupRun,
   BackupStatus,
+  RestoreStatus,
+  SaveJob,
   ConsoleRecord,
+  PsnAccount,
   CoreStatus,
   DesktopSettings,
   LibrarySave,
@@ -74,6 +77,22 @@ export async function addPlaystation(address: string): Promise<ConsoleRecord> {
   return invoke<ConsoleRecord>('add_playstation', { address })
 }
 
+export async function listAccounts(): Promise<PsnAccount[]> {
+  return invoke<PsnAccount[]>('list_accounts')
+}
+
+export async function checkAccounts(): Promise<PsnAccount[]> {
+  return invoke<PsnAccount[]>('check_accounts')
+}
+
+export async function addPsnAccount(psn: string): Promise<PsnAccount[]> {
+  return invoke<PsnAccount[]>('add_psn_account', { psn })
+}
+
+export async function removeAccount(accountHex: string): Promise<PsnAccount[]> {
+  return invoke<PsnAccount[]>('remove_account', { accountHex })
+}
+
 export async function findUsbAccounts(path: string): Promise<UsbAccount[]> {
   return invoke<UsbAccount[]>('find_usb_accounts', { path })
 }
@@ -122,6 +141,47 @@ export async function cancelBackup(generation?: number): Promise<BackupStatus> {
 
 export async function listBackupRuns(): Promise<BackupRun[]> {
   return invoke<BackupRun[]>('list_backup_runs')
+}
+
+export async function startConsoleRestore(
+  id: string,
+  path: string,
+): Promise<RestoreStatus> {
+  return invoke<RestoreStatus>('start_console_restore', { id, path })
+}
+
+export async function restoreStatus(): Promise<RestoreStatus> {
+  return invoke<RestoreStatus>('restore_status')
+}
+
+export async function cancelRestore(generation?: number): Promise<RestoreStatus> {
+  return invoke<RestoreStatus>('cancel_restore', { generation })
+}
+
+export async function startSaveJob(request: {
+  saveId: string
+  path: string
+  source: string
+  platform: string | null
+  titleName: string
+  saveName: string
+  operation: string
+  accountId?: string | null
+  titleId?: string | null
+}): Promise<SaveJob> {
+  return invoke<SaveJob>('start_save_job', { request })
+}
+
+export async function listSaveJobs(): Promise<SaveJob[]> {
+  return invoke<SaveJob[]>('list_save_jobs')
+}
+
+export async function cancelSaveJob(id: number): Promise<void> {
+  return invoke('cancel_save_job', { id })
+}
+
+export async function saveJobResult(id: number, beside: string): Promise<string> {
+  return invoke<string>('save_job_result', { id, beside })
 }
 
 export async function openConsoleDashboard(

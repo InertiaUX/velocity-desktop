@@ -1,14 +1,34 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { EmptyState } from '../components/EmptyState'
+import { Loading } from '../components/Loading'
+import { RestoreWizard } from '../components/RestoreWizard'
 import { listBackupRuns } from '../lib/core'
 import type { BackupRun } from '../lib/types'
 import { useDesktop } from '../state/context'
 
 export function BackupsPage() {
-  const { status, runtime } = useDesktop()
+  const { status, runtime, consoles } = useDesktop()
   const backupPath = status?.settings.backupPath
   const [runs, setRuns] = useState<BackupRun[]>([])
   const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(runtime)
+  const queryKey = `${runtime}:${status?.backupCount ?? 0}`
+  const [seenQuery, setSeenQuery] = useState(queryKey)
+  if (seenQuery !== queryKey) {
+    setSeenQuery(queryKey)
+    setLoading(runtime)
+  }
+  const [restorePath, setRestorePath] = useState<string | null>(null)
+  const [restoreConsoleId, setRestoreConsoleId] = useState<string | null>(null)
+  const paired = useMemo(
+    () =>
+      consoles.filter(
+        (console) => console.kind === 'playstation' && console.linkState === 'linked',
+      ),
+    [consoles],
+  )
+  const restoreConsole =
+    paired.find((console) => console.id === restoreConsoleId) ?? paired[0] ?? null
 
   useEffect(() => {
     if (!runtime) {
@@ -27,6 +47,11 @@ export function BackupsPage() {
           setError(err instanceof Error ? err.message : String(err))
         }
       })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false)
+        }
+      })
     return () => {
       cancelled = true
     }
@@ -38,7 +63,7 @@ export function BackupsPage() {
         <h1>Backups</h1>
         <p className="muted">
           Local Data Transfer backups land under your backup folder. Start Backup
-          all from a paired console.
+          all from a paired console, or restore a finished backup back to one.
         </p>
       </header>
       <section className="panel">
@@ -50,10 +75,11 @@ export function BackupsPage() {
         </p>
       </section>
       {error ? <p className="error">{error}</p> : null}
-      {runs.length === 0 ? (
+      {loading ? <Loading label="Looking for backups." /> : null}
+      {!loading && runs.length === 0 ? (
         <EmptyState
           title="No backups yet"
-          body="Pair a PlayStation, then use Backup all saves on that console. Encrypted dumps and manifests will show up here."
+          body="Pair a PlayStation, then use Backup all on that console. Finished backups show up here and can be restored."
         />
       ) : (
         <section className="panel">
@@ -66,11 +92,40 @@ export function BackupsPage() {
                   {run.consoleId} · {run.stamp}
                 </span>
                 <span className="muted">{run.path}</span>
+                {run.hasManifest ? (
+                  <button
+                    className="btn btn-small"
+                    type="button"
+                    disabled={!runtime || paired.length === 0}
+                    onClick={() => {
+                      setRestorePath(run.path)
+                      setRestoreConsoleId(
+                        paired.find((console) => console.id === run.consoleId)?.id ??
+                          paired[0]?.id ??
+                          null,
+                      )
+                    }}
+                  >
+                    Restore
+                  </button>
+                ) : null}
               </li>
             ))}
           </ul>
         </section>
       )}
+      {paired.length === 0 && runs.some((run) => run.hasManifest) ? (
+        <p className="muted">Pair a PlayStation before restoring a backup.</p>
+      ) : null}
+      {restoreConsole && restorePath ? (
+        <RestoreWizard
+          key={`${restoreConsole.id}-${restorePath}`}
+          console={restoreConsole}
+          runtime={Boolean(runtime)}
+          initialPath={restorePath}
+          onClose={() => setRestorePath(null)}
+        />
+      ) : null}
     </div>
   )
 }

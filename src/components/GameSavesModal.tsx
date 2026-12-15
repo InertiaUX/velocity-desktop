@@ -1,13 +1,69 @@
-import { useEffect } from 'react'
-import type { GameGroup } from '../lib/library'
-import { saveSourceLabel } from '../lib/library'
+import { useEffect, useRef, useState } from 'react'
+import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener'
+import {
+  cancelSaveJob,
+  listAccounts,
+  listSaveJobs,
+  saveJobResult,
+  startSaveJob,
+} from '../lib/core'
+import { isUnknownGame, saveSourceLabel, type GameGroup } from '../lib/library'
+import type { LibrarySave, PsnAccount, SaveJob } from '../lib/types'
+import { Loading } from './Loading'
 
 type GameSavesModalProps = {
   game: GameGroup
+  runtime: boolean
   onClose: () => void
 }
 
-export function GameSavesModal({ game, onClose }: GameSavesModalProps) {
+type PromptKind = 'open' | 'save'
+type PromptChoice = PromptKind | 'later'
+
+const ACTIONS = [
+  { id: 'inspect', label: 'Inspect' },
+  { id: 'validate', label: 'Validate' },
+  { id: 'decrypt', label: 'Decrypt' },
+  { id: 'encrypt', label: 'Encrypt' },
+]
+
+function psnFor(save: LibrarySave, accounts: PsnAccount[]): string | null {
+  const hex = save.accountId?.trim().toLowerCase()
+  if (!hex) {
+    return null
+  }
+  const match = accounts.find((account) => account.accountHex.toLowerCase() === hex)
+  const name = match?.psn?.trim()
+  return name ? name : null
+}
+
+function saveTitle(save: LibrarySave, accounts: PsnAccount[]) {
+  const psn = psnFor(save, accounts)
+  return (
+    <span className="save-list-title">
+      <span className="save-list-name">{save.saveName || 'Unnamed save'}</span>
+      {psn ? <span className="save-psn">{psn}</span> : null}
+    </span>
+  )
+}
+
+export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) {
+  const [screen, setScreen] = useState<'pick' | 'job'>('pick')
+  const [selectMultiple, setSelectMultiple] = useState(false)
+  const [checked, setChecked] = useState<string[]>([])
+  const [chosen, setChosen] = useState<LibrarySave[]>([])
+  const [accounts, setAccounts] = useState<PsnAccount[]>([])
+  const [accountHex, setAccountHex] = useState('')
+  const [titleId, setTitleId] = useState('')
+  const [useExistingTitle, setUseExistingTitle] = useState(false)
+  const [action, setAction] = useState<string | null>(null)
+  const [job, setJob] = useState<SaveJob | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [prompt, setPrompt] = useState<PromptKind | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const alive = useRef(true)
+  const promptWait = useRef<((choice: PromptChoice) => void) | null>(null)
+
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.key === 'Escape') {
@@ -18,34 +74,379 @@ export function GameSavesModal({ game, onClose }: GameSavesModalProps) {
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
+  useEffect(() => {
+    return () => {
+      alive.current = false
+      promptWait.current?.('later')
+      promptWait.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!runtime) {
+      return
+    }
+    let cancelled = false
+    void listAccounts()
+      .then((next) => {
+        if (!cancelled) {
+          setAccounts(next)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAccounts([])
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [runtime])
+
+  const sharedTitleId = chosen.every(
+    (save) => (save.titleId ?? '') === (chosen[0]?.titleId ?? ''),
+  )
+    ? (chosen[0]?.titleId?.trim() ?? '')
+    : ''
+  const regionTitleId = useExistingTitle ? sharedTitleId : titleId.trim()
+  const running = busy && job?.state === 'running'
   const count = game.saves.length
+  const subject =
+    chosen.length === 1
+      ? chosen[0]?.saveName || 'this save'
+      : `these ${chosen.length} saves`
+
+  function openJob(saves: LibrarySave[]) {
+    setChosen(saves)
+    setScreen('job')
+    setUseExistingTitle(false)
+    setTitleId('')
+    setAction(null)
+    setJob(null)
+    setPrompt(null)
+    setError(null)
+  }
+
+  function toggleSave(save: LibrarySave) {
+    setChecked((current) =>
+      current.includes(save.id)
+        ? current.filter((id) => id !== save.id)
+        : [...current, save.id],
+    )
+    setError(null)
+  }
+
+  function ask(kind: PromptKind): Promise<PromptChoice> {
+    setPrompt(kind)
+    return new Promise((resolve) => {
+      promptWait.current = resolve
+    })
+  }
+
+  function answer(choice: PromptChoice) {
+    setPrompt(null)
+    promptWait.current?.(choice)
+    promptWait.current = null
+  }
+
+  async function waitUntilDone(id: number): Promise<SaveJob | null> {
+    for (;;) {
+      if (!alive.current) {
+        return null
+      }
+      const jobs = await listSaveJobs()
+      if (!alive.current) {
+        return null
+      }
+      const mine = jobs.find((item) => item.id === id) ?? null
+      if (mine) {
+        setJob(mine)
+      }
+      if (mine && mine.state !== 'running') {
+        return mine
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 800))
+    }
+  }
+
+  async function run(operation: string) {
+    if (!runtime || chosen.length === 0 || busy) {
+      return
+    }
+    setBusy(true)
+    setError(null)
+    setAction(operation)
+    setPrompt(null)
+    try {
+      for (const save of chosen) {
+        if (!alive.current) {
+          return
+        }
+        const started = await startSaveJob({
+          saveId: save.id,
+          path: save.path,
+          source: save.source,
+          platform: save.platform,
+          titleName: save.titleName,
+          saveName: save.saveName,
+          operation,
+          accountId: operation === 'resign' ? accountHex : null,
+          titleId: operation === 'reregion' ? regionTitleId : null,
+        })
+        if (!alive.current) {
+          return
+        }
+        setJob(started)
+        const finished = await waitUntilDone(started.id)
+        if (!alive.current || !finished) {
+          return
+        }
+        if (finished.state === 'failed' || finished.state === 'cancelled') {
+          return
+        }
+        if (finished.outputPath && finished.state === 'completed') {
+          const kind = finished.operation === 'resign' ? 'open' : 'save'
+          const choice = await ask(kind)
+          if (!alive.current) {
+            return
+          }
+          if (choice === 'open') {
+            await openPath(finished.outputPath)
+          }
+          if (choice === 'save') {
+            const saved = await saveJobResult(finished.id, save.path)
+            await revealItemInDir(saved)
+          }
+        }
+      }
+    } catch (err) {
+      if (alive.current) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      if (alive.current) {
+        setBusy(false)
+      }
+    }
+  }
+
+  function actionClass(id: string): string {
+    if (action !== id || !job || job.state === 'running') {
+      return 'btn btn-small'
+    }
+    if (job.state === 'completed') {
+      return 'btn btn-small is-ok'
+    }
+    if (job.state === 'failed') {
+      return 'btn btn-small is-bad'
+    }
+    return 'btn btn-small'
+  }
 
   return (
     <div className="modal-backdrop" role="presentation" onClick={onClose}>
       <section
-        className="modal"
+        className="modal modal-wide"
         role="dialog"
         aria-modal="true"
         aria-labelledby="game-saves-title"
         onClick={(event) => event.stopPropagation()}
       >
-        <p className="modal-step">
-          {game.titleId ?? 'PPSA not found'}
-          {game.platform ? ` · ${game.platform.toUpperCase()}` : ''}
-        </p>
-        <h2 id="game-saves-title">{game.titleName}</h2>
-        <p className="muted">
-          {count === 1 ? '1 save' : `${count} saves`} for this game.
-        </p>
-        <ul className="save-list">
-          {game.saves.map((save) => (
-            <li className="save-list-item" key={save.id}>
-              <span className="save-list-name">{save.saveName || 'Unnamed save'}</span>
-              <span className="save-list-meta">{saveSourceLabel(save)}</span>
-            </li>
-          ))}
-        </ul>
+        <div className="modal-scroll">
+          <p className="modal-step">
+            {game.titleId ?? 'PPSA not found'}
+            {game.platform ? ` · ${game.platform.toUpperCase()}` : ''}
+          </p>
+          <h2 id="game-saves-title">{game.titleName}</h2>
+          {screen === 'pick' ? (
+            <>
+              <p className="muted">
+                {isUnknownGame(game)
+                  ? "These saves don't have a title ID. Pick one to choose a job."
+                  : `${count === 1 ? '1 save' : `${count} saves`} for this game. Pick one to choose a job.`}
+              </p>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={selectMultiple}
+                  onChange={(event) => {
+                    setSelectMultiple(event.target.checked)
+                    setChecked([])
+                  }}
+                />
+                Select multiple
+              </label>
+              <ul className="save-list">
+                {game.saves.map((save) => {
+                  const picked = checked.includes(save.id)
+                  return (
+                    <li className="save-list-item" key={save.id}>
+                      <button
+                        className={picked ? 'save-pick is-selected' : 'save-pick'}
+                        type="button"
+                        onClick={() => {
+                          if (selectMultiple) {
+                            toggleSave(save)
+                            return
+                          }
+                          openJob([save])
+                        }}
+                      >
+                        {saveTitle(save, accounts)}
+                        <span className="save-list-meta">{saveSourceLabel(save)}</span>
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </>
+          ) : (
+            <div className="save-actions">
+              <p className="muted">What should Velocity do with {subject}?</p>
+              <ul className="save-list">
+                {chosen.map((save) => (
+                  <li className="save-list-item" key={save.id}>
+                    {saveTitle(save, accounts)}
+                  </li>
+                ))}
+              </ul>
+              <div className="btn-row">
+                {ACTIONS.map((item) => (
+                  <button
+                    key={item.id}
+                    className={actionClass(item.id)}
+                    type="button"
+                    disabled={!runtime || busy}
+                    onClick={() => void run(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              {accounts.length > 0 ? (
+                <label className="field">
+                  Saved account
+                  <select
+                    value={accountHex}
+                    disabled={!runtime || busy}
+                    onChange={(event) => setAccountHex(event.target.value)}
+                  >
+                    <option value="">Choose a saved account</option>
+                    {accounts.map((account) => (
+                      <option key={account.accountHex} value={account.accountHex}>
+                        {account.psn ?? 'PSN not found'} · {account.accountId}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <p className="muted">Add an account in Accounts before re-signing.</p>
+              )}
+              <button
+                className={actionClass('resign')}
+                type="button"
+                disabled={!runtime || busy || accountHex === ''}
+                onClick={() => void run('resign')}
+              >
+                Re-sign
+              </button>
+              <label className="field">
+                New title ID
+                <input
+                  value={useExistingTitle ? sharedTitleId : titleId}
+                  disabled={!runtime || busy || useExistingTitle}
+                  placeholder="PPSA01234"
+                  onChange={(event) => setTitleId(event.target.value)}
+                />
+              </label>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={useExistingTitle}
+                  disabled={!runtime || busy || sharedTitleId === ''}
+                  onChange={(event) => setUseExistingTitle(event.target.checked)}
+                />
+                Use existing
+              </label>
+              <button
+                className={actionClass('reregion')}
+                type="button"
+                disabled={!runtime || busy || regionTitleId === ''}
+                onClick={() => void run('reregion')}
+              >
+                Change region
+              </button>
+              {running && job ? <Loading label={job.phase || 'Working on the save.'} /> : null}
+              {job && job.state === 'failed' && job.error ? <p className="error">{job.error}</p> : null}
+              {job && job.state === 'completed' && !prompt ? (
+                <p className="muted">{job.summary || job.phase}</p>
+              ) : null}
+              {prompt === 'open' ? (
+                <div className="save-actions">
+                  <p>Open the finished save?</p>
+                  <div className="btn-row">
+                    <button className="btn btn-small" type="button" onClick={() => answer('open')}>
+                      Open
+                    </button>
+                    <button className="btn btn-small" type="button" onClick={() => answer('later')}>
+                      Not now
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+              {prompt === 'save' ? (
+                <div className="save-actions">
+                  <p>Download the result?</p>
+                  <div className="btn-row">
+                    <button className="btn btn-small" type="button" onClick={() => answer('save')}>
+                      Download
+                    </button>
+                    <button className="btn btn-small" type="button" onClick={() => answer('later')}>
+                      Not now
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+          {error ? <p className="error">{error}</p> : null}
+        </div>
         <div className="btn-row modal-actions">
+          {screen === 'pick' && selectMultiple ? (
+            <button
+              className="btn btn-small"
+              type="button"
+              disabled={checked.length === 0}
+              onClick={() => {
+                const saves = checked
+                  .map((id) => game.saves.find((save) => save.id === id))
+                  .filter((save): save is LibrarySave => save !== undefined)
+                if (saves.length > 0) {
+                  openJob(saves)
+                }
+              }}
+            >
+              Next
+            </button>
+          ) : null}
+          {screen === 'job' && !busy ? (
+            <button
+              className="btn btn-small"
+              type="button"
+              onClick={() => {
+                setScreen('pick')
+                setPrompt(null)
+                setError(null)
+              }}
+            >
+              Back
+            </button>
+          ) : null}
+          {running && job ? (
+            <button className="btn btn-small" type="button" onClick={() => void cancelSaveJob(job.id)}>
+              Cancel
+            </button>
+          ) : null}
           <button className="btn btn-small" type="button" onClick={onClose}>
             Close
           </button>

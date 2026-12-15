@@ -3,6 +3,7 @@ export type DesktopSettings = {
   backupPath: string | null
   pairingKeyHelper?: string | null
   pairingApiUrl?: string | null
+  autoUpdate?: boolean | null
 }
 
 export type CoreStatus = {
@@ -15,6 +16,7 @@ export type CoreStatus = {
   dbPath: string
   settings: DesktopSettings
   consoleCount: number
+  accountCount: number
   libraryCount: number
   activeJobs: number
   backupCount: number
@@ -61,6 +63,14 @@ export type ConsoleRecord = {
   managerPort: number | null
 }
 
+export type PsnAccount = {
+  accountId: string
+  accountHex: string
+  psn: string | null
+  source: string
+  consoleName: string | null
+}
+
 export type UsbAccount = {
   hint: string
   hex: string
@@ -88,6 +98,7 @@ export type LibrarySave = {
   source: string
   path: string
   coverDataUrl: string | null
+  accountId: string | null
 }
 
 export type BackupStatus = {
@@ -110,4 +121,33 @@ export type BackupRun = {
   stamp: string
   path: string
   hasManifest: boolean
+}
+
+export type SaveJob = {
+  id: number
+  operation: string
+  saveId: string
+  saveName: string
+  titleName: string
+  route: string
+  phase: string
+  state: string
+  error: string | null
+  summary: string | null
+  outputPath: string | null
+}
+
+export type RestoreStatus = {
+  active: boolean
+  consoleId: string | null
+  consoleName: string | null
+  phase: string
+  currentEntryId: number | null
+  completedEntries: number
+  totalEntries: number
+  bytesSent: number
+  backupPath: string | null
+  error: string | null
+  done: boolean
+  generation: number
 }

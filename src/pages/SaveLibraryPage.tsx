@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { EmptyState } from '../components/EmptyState'
 import { GameSavesModal } from '../components/GameSavesModal'
+import { Loading } from '../components/Loading'
 import { listLibrary, pickFolder } from '../lib/core'
-import { groupByGame } from '../lib/library'
+import { groupByGame, isUnknownGame } from '../lib/library'
 import type { LibrarySave } from '../lib/types'
 import { useDesktop } from '../state/context'
 
@@ -13,6 +14,13 @@ export function SaveLibraryPage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selectedGame, setSelectedGame] = useState<string | null>(null)
+  const [loading, setLoading] = useState(runtime)
+  const queryKey = `${runtime}:${libraryPath ?? ''}`
+  const [seenQuery, setSeenQuery] = useState(queryKey)
+  if (seenQuery !== queryKey) {
+    setSeenQuery(queryKey)
+    setLoading(runtime)
+  }
 
   const games = useMemo(() => groupByGame(saves), [saves])
   const openGame = games.find((game) => game.key === selectedGame) ?? null
@@ -32,6 +40,11 @@ export function SaveLibraryPage() {
       .catch((err: unknown) => {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false)
         }
       })
     return () => {
@@ -88,7 +101,8 @@ export function SaveLibraryPage() {
           {busy ? 'Choosing…' : libraryPath ? 'Change library folder' : 'Choose library folder'}
         </button>
       </section>
-      {games.length === 0 ? (
+      {loading ? <Loading label="Looking through the library." /> : null}
+      {!loading && games.length === 0 ? (
         <EmptyState
           title="Library is empty"
           body={
@@ -109,7 +123,12 @@ export function SaveLibraryPage() {
                 onClick={() => setSelectedGame(game.key)}
               >
                 <div className="save-cover">
-                  {game.coverDataUrl ? (
+                  {isUnknownGame(game) ? (
+                    <span className="save-folder" aria-hidden="true">
+                      <span className="save-folder-tab" />
+                      <span className="save-folder-body" />
+                    </span>
+                  ) : game.coverDataUrl ? (
                     <img src={game.coverDataUrl} alt="" />
                   ) : (
                     <span className="save-cover-fallback">
@@ -132,7 +151,11 @@ export function SaveLibraryPage() {
         </div>
       )}
       {openGame ? (
-        <GameSavesModal game={openGame} onClose={() => setSelectedGame(null)} />
+        <GameSavesModal
+          game={openGame}
+          runtime={Boolean(runtime)}
+          onClose={() => setSelectedGame(null)}
+        />
       ) : null}
     </div>
   )

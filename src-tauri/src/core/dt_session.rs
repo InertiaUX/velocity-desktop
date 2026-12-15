@@ -2,8 +2,7 @@
 //!
 //! Desktop connects to a PlayStation as a Data Transfer client on the command
 //! and data ports, completes the 64-byte handshake, and exchanges encrypted
-//! command records. This is clean-room Velocity code. It does not copy
-//! another project's source.
+//! command records.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};

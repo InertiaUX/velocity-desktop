@@ -69,7 +69,7 @@ export CARGO_TARGET_DIR="$HOME/.cache/velocity-desktop/target"
 ## What this foundation includes
 
 - Tauri 2 window named Velocity
-- Workspace navigation: Overview, Consoles, Save Library, Processing, Backups, Activity, Settings
+- Workspace navigation: Overview, Consoles, Accounts, Save Library, Backups, Activity, Settings
 - SQLite settings, activity log, and console registry
 - Native folder picker for library and backup folders
 - Manual console add, local network scan, and Velocity presence checks

@@ -1,0 +1,105 @@
+name: Desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.1.1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            artifact: macos-arm64
+          - os: macos-14
+            artifact: macos-x64
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            artifact: windows-x64
+          - os: ubuntu-22.04
+            artifact: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2 file
+      - name: Install frontend
+        run: npm ci
+      - name: Build Desktop
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/velocity-desktop-target
+          TAURI_TARGET: ${{ matrix.target }}
+        run: |
+          if [ -n "$TAURI_TARGET" ]; then
+            rustup target add "$TAURI_TARGET"
+            npm run desktop:build -- --target "$TAURI_TARGET"
+          else
+            npm run desktop:build
+          fi
+      - name: Collect installers
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/velocity-desktop-target
+          TAURI_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ -n "$TAURI_TARGET" ]; then
+            BUNDLE="$CARGO_TARGET_DIR/$TAURI_TARGET/release/bundle"
+          else
+            BUNDLE="$CARGO_TARGET_DIR/release/bundle"
+          fi
+          OUT="$GITHUB_WORKSPACE/dist/desktop"
+          mkdir -p "$OUT"
+          copy_one() {
+            if [ ! -f "$1" ]; then
+              echo "missing $1" >&2
+              exit 1
+            fi
+            cp "$1" "$2"
+          }
+          case "${{ matrix.artifact }}" in
+            macos-arm64)
+              DMG="$(find "$BUNDLE/dmg" -name '*.dmg' -type f | head -n 1)"
+              APP="$(find "$BUNDLE/macos" -name '*.app' -type d | head -n 1)"
+              copy_one "$DMG" "$OUT/Velocity-Desktop-$VERSION-macOS-arm64.dmg"
+              ditto -c -k --keepParent "$APP" "$OUT/Velocity-Desktop-$VERSION-macOS-arm64.zip"
+              ;;
+            macos-x64)
+              DMG="$(find "$BUNDLE/dmg" -name '*.dmg' -type f | head -n 1)"
+              APP="$(find "$BUNDLE/macos" -name '*.app' -type d | head -n 1)"
+              copy_one "$DMG" "$OUT/Velocity-Desktop-$VERSION-macOS-x86_64.dmg"
+              ditto -c -k --keepParent "$APP" "$OUT/Velocity-Desktop-$VERSION-macOS-x86_64.zip"
+              ;;
+            windows-x64)
+              SETUP="$(find "$BUNDLE" -name '*-setup.exe' -type f | head -n 1)"
+              copy_one "$SETUP" "$OUT/Velocity-Desktop-$VERSION-windows-x64-setup.exe"
+              ;;
+            linux-x64)
+              APPIMAGE="$(find "$BUNDLE" \( -name '*.AppImage' -o -name '*.appimage' \) -type f | head -n 1)"
+              DEB="$(find "$BUNDLE" -name '*.deb' -type f | head -n 1)"
+              copy_one "$APPIMAGE" "$OUT/Velocity-Desktop-$VERSION-linux-x64.AppImage"
+              copy_one "$DEB" "$OUT/Velocity-Desktop-$VERSION-linux-x64.deb"
+              ;;
+          esac
+          ls -l "$OUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.artifact }}
+          path: dist/desktop/Velocity-Desktop-*

@@ -12,6 +12,7 @@ const BACKUP_PATH: &str = "backup_path";
 const PAIRING_KEY_HELPER: &str = "pairing_key_helper";
 const PAIRING_API_URL: &str = "pairing_api_url";
 const PAIRING_API_TOKEN: &str = "pairing_api_token";
+const AUTO_UPDATE: &str = "auto_update";
 pub const DEFAULT_PAIRING_API_URL: &str = "https://api.vty.dev";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -25,6 +26,10 @@ pub struct DesktopSettings {
     pub pairing_key_helper: Option<String>,
     #[serde(default)]
     pub pairing_api_url: Option<String>,
+    /// When omitted, a settings save leaves the stored choice alone.
+    /// Missing storage means auto-update stays on.
+    #[serde(default)]
+    pub auto_update: Option<bool>,
 }
 
 pub fn load(conn: &Connection) -> Result<DesktopSettings, CoreError> {
@@ -38,7 +43,12 @@ pub fn load(conn: &Connection) -> Result<DesktopSettings, CoreError> {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| DEFAULT_PAIRING_API_URL.into()),
         ),
+        auto_update: Some(auto_update_enabled(conn)?),
     })
+}
+
+pub fn auto_update_enabled(conn: &Connection) -> Result<bool, CoreError> {
+    Ok(get(conn, AUTO_UPDATE)?.as_deref() != Some("0"))
 }
 
 pub fn pairing_api_url(conn: &Connection) -> Result<String, CoreError> {
@@ -124,6 +134,10 @@ pub fn update(conn: &Connection, incoming: DesktopSettings) -> Result<DesktopSet
         None => {}
     }
 
+    if let Some(enabled) = incoming.auto_update {
+        set(conn, AUTO_UPDATE, if enabled { "1" } else { "0" })?;
+    }
+
     load(conn)
 }
 
@@ -178,5 +192,21 @@ mod tests {
         let encoded = serde_json::to_string(&loaded).expect("serialize settings");
         assert!(!encoded.contains("pairing-ui-check"));
         assert!(!encoded.contains("pairingApiToken"));
+    }
+
+    #[test]
+    fn auto_update_stays_on_until_turned_off() {
+        let conn = memory();
+        let loaded = load(&conn).expect("load");
+        assert_eq!(loaded.auto_update, Some(true));
+        let mut off = loaded.clone();
+        off.auto_update = Some(false);
+        let saved = update(&conn, off).expect("save");
+        assert_eq!(saved.auto_update, Some(false));
+        let mut folder_only = saved.clone();
+        folder_only.auto_update = None;
+        folder_only.library_path = None;
+        let kept = update(&conn, folder_only).expect("keep");
+        assert_eq!(kept.auto_update, Some(false));
     }
 }

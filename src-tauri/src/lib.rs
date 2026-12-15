@@ -24,6 +24,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let paths = AppPaths::from_app(app.handle())?;
             let state = CoreState::open(paths)?;
@@ -43,6 +45,10 @@ pub fn run() {
             commands::probe_console,
             commands::discover_playstations,
             commands::add_playstation,
+            commands::list_accounts,
+            commands::check_accounts,
+            commands::add_psn_account,
+            commands::remove_account,
             commands::find_usb_accounts,
             commands::link_console,
             commands::start_pairing,
@@ -53,7 +59,14 @@ pub fn run() {
             commands::start_console_backup,
             commands::backup_status,
             commands::cancel_backup,
-            commands::list_backup_runs
+            commands::list_backup_runs,
+            commands::start_console_restore,
+            commands::restore_status,
+            commands::cancel_restore,
+            commands::start_save_job,
+            commands::list_save_jobs,
+            commands::cancel_save_job,
+            commands::save_job_result
         ])
         .run(tauri::generate_context!())
         .expect("error while running Velocity Desktop");

@@ -10,6 +10,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::consoles;
+use super::db;
 use super::dt_download::{self, DownloadProgress, DownloadTarget, backup_stamp};
 use super::pairing;
 use super::paths::path_to_string;
@@ -103,6 +104,10 @@ impl BackupRuntime {
                 "Velocity could not find a key source for this backup.".into(),
             )
         })?;
+        let saved = consoles::dt_profile(conn, console_id)?;
+        let hardware_id = saved.map(|(hardware, _)| hardware).unwrap_or(3);
+        let saved_variant = saved.map(|(_, variant)| variant);
+        let db_path = conn.path().map(PathBuf::from);
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let session = Arc::new(BackupSession {
@@ -131,12 +136,15 @@ impl BackupRuntime {
             host_id: console.host_id.clone(),
             firmware: console.firmware.clone(),
             approval_prefix_hex: prefix,
-            hardware_id: 3,
+            hardware_id,
+            saved_variant,
         };
         let console_id_owned = console.id.clone();
         let handle = thread::spawn(move || {
             let mut progress = SessionProgress {
                 session: Arc::clone(&worker),
+                db_path,
+                console_id: console_id_owned.clone(),
             };
             let result = dt_download::download_all(
                 &target,
@@ -234,6 +242,8 @@ impl BackupRuntime {
 
 struct SessionProgress {
     session: Arc<BackupSession>,
+    db_path: Option<PathBuf>,
+    console_id: String,
 }
 
 impl DownloadProgress for SessionProgress {
@@ -241,6 +251,15 @@ impl DownloadProgress for SessionProgress {
         set_status(&self.session, |status| {
             status.phase = message.into();
         });
+    }
+
+    fn approved(&mut self, hardware_id: u32, variant: u32) {
+        let Some(path) = self.db_path.as_ref() else {
+            return;
+        };
+        if let Ok(conn) = db::open(path) {
+            let _ = consoles::save_dt_profile(&conn, &self.console_id, hardware_id, variant);
+        }
     }
 
     fn entry(&mut self, entry_id: u32, index: usize, total: usize) {
@@ -259,7 +278,7 @@ fn set_status(session: &BackupSession, update: impl FnOnce(&mut BackupStatus)) {
     }
 }
 
-fn backup_root(conn: &Connection) -> Result<PathBuf, CoreError> {
+pub(crate) fn backup_root(conn: &Connection) -> Result<PathBuf, CoreError> {
     let settings = settings::load(conn)?;
     if let Some(path) = settings.backup_path.filter(|value| !value.is_empty()) {
         return Ok(PathBuf::from(path).join("Backups"));

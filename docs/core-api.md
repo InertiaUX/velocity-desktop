@@ -58,6 +58,22 @@ Searches the local network with PlayStation device discovery and saves answering
 
 Adds a stock PlayStation by private IPv4 address and probes it.
 
+## `list_accounts`
+
+Returns PSN accounts saved on this computer. Each row has the decimal account ID, the 16-character hex ID, the PSN when it is known, and where it was found. The account ID is not written to the activity log.
+
+## `check_accounts`
+
+Reads users from each Velocity manager answering on the local network, and account IDs already saved with a paired PlayStation. New rows are kept. A later check fills in a PSN when a manager has the name. Host preview is skipped.
+
+## `add_psn_account`
+
+Saves an account from a PSN. Desktop asks a reachable manager first. If that manager does not know the name, Desktop asks the saved API URL and stores the decimal account ID and its 16-character hex form. A 16-character hex ID or a long decimal account ID is saved directly. When the lookup fails, the Accounts page explains how to paste an ID. The activity log records that an account was saved, not the ID or the PSN.
+
+## `remove_account`
+
+Removes one saved account by its 16-character hex ID.
+
 ## `find_usb_accounts`
 
 Reads 16-hex account folder names from a PS4 USB backup path.
@@ -68,7 +84,7 @@ Pairs a saved PlayStation with a decimal account ID, a 16-hex account ID, or a U
 
 ## `start_pairing`
 
-Starts the pairing network service for one saved PlayStation on macOS, Windows, or Linux. The service listens on the local pairing ports, advertises Velocity Pairing to that console, and waits for its search and command connection. After that console connects, Desktop runs the pairing handshake and keeps the popup on the wait step. Desktop first asks a LAN Velocity key helper when one is reachable, then submits a `pairing-keys` job to the Velocity API and keeps polling until an enrolled worker returns the session keys, or until the popup is closed. That helper or worker can be on another jailbroken PlayStation. It then reads the pairing identifier from the console's encrypted request. Search, connect, or a handshake start does not save pairing. The popup marks the console paired only after a pairing identifier or PSN account is saved.
+Starts the pairing network service for one saved PlayStation on macOS, Windows, or Linux. The service listens on the local pairing ports, advertises Velocity Pairing to that console, and waits for its search and command connection. After that console connects, Desktop runs the pairing handshake and keeps the popup on the wait step. Desktop asks Velocity for session keys and keeps polling until they arrive, or until the popup is closed. The popup says it is waiting on Velocity. It then reads the pairing identifier from the console's encrypted request. The console being paired can stay stock. Search, connect, or a handshake start does not save pairing. The popup marks the console paired only after a pairing identifier or PSN account is saved.
 
 ## `pairing_status`
 
@@ -85,3 +101,47 @@ Clears the saved pairing for one PlayStation. The console stays in the registry.
 ## `forget_console`
 
 Removes one saved console by `id`.
+
+## `start_console_backup`
+
+Starts a Data Transfer download of every save on one paired PlayStation. The work runs on a background thread. The command returns as soon as that thread is running.
+
+## `backup_status`
+
+Returns the current backup phase, entry counts, output folder, and error. A missing command is an error the window shows once. It does not keep polling.
+
+## `cancel_backup`
+
+Stops the backup thread without waiting for it to finish. Optional `generation` ignores a cancel for an older job.
+
+## `list_backup_runs`
+
+Lists backup folders under the backup path, or the library path when no backup folder is set.
+
+## `start_console_restore`
+
+Serves one backup folder to a paired PlayStation. `path` must be a finished backup under the backup folder. The user opens Data Transfer on the console and selects Velocity. The work runs on a background thread.
+
+## `restore_status`
+
+Returns the current restore phase, entry counts, backup path, and error.
+
+## `cancel_restore`
+
+Stops the restore without waiting for the worker thread. Optional `generation` ignores a cancel for an older job.
+
+## `start_save_job`
+
+Starts one inspect, validate, decrypt, encrypt, resign, or reregion job for a library save. A Velocity manager on the local network runs it when one is answering. Otherwise Desktop uploads the save to the saved API URL and waits with that job's read token. No submit token is stored. One job runs at a time. While that API job is queued, the phase says Desktop is waiting for this user's turn. A claimed job says Velocity is working on the save. When the result names a file, Desktop keeps that file on the job.
+
+## `list_save_jobs`
+
+Returns recent save jobs started on this computer, newest first. `outputPath` is set when a finished file was kept.
+
+## `save_job_result`
+
+Copies that finished file into the library folder, next to the original save, and returns the new path. A job that only has a summary has nothing to copy.
+
+## `cancel_save_job`
+
+Asks the running save job to stop. It does not wait for the worker thread.

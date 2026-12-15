@@ -6,7 +6,7 @@ use super::settings::DesktopSettings;
 use crate::error::CoreError;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const CORE_API_VERSION: &str = "0.3.9";
+const CORE_API_VERSION: &str = "0.4.0";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +20,7 @@ pub struct CoreStatus {
     pub db_path: String,
     pub settings: DesktopSettings,
     pub console_count: u32,
+    pub account_count: u32,
     pub library_count: u32,
     pub active_jobs: u32,
     pub backup_count: u32,
@@ -39,8 +40,11 @@ pub fn snapshot(state: &CoreState) -> Result<CoreStatus, CoreError> {
         db_path: state.paths.db_path.to_string_lossy().into_owned(),
         settings,
         console_count: consoles::count(&conn)?,
+        account_count: super::accounts::count(&conn)?,
         library_count: super::library::folder_count(&conn)?,
-        active_jobs: if state.backup.status()?.active { 1 } else { 0 },
+        active_jobs: u32::from(state.backup.status()?.active)
+            + u32::from(state.restore.status()?.active)
+            + super::save_jobs::active_count(&conn)?,
         backup_count: super::backup::list_backup_runs(&conn)?.len() as u32,
         worker_available: consoles::any_engine_running(&conn)?,
     })

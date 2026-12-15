@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   backupStatus,
   cancelBackup,
@@ -14,48 +14,75 @@ type BackupWizardProps = {
 
 export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
   const [status, setStatus] = useState<BackupStatus | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(
+    runtime ? null : 'Open this window through Velocity Desktop, not a browser tab.',
+  )
+
+  const timerRef = useRef<number | null>(null)
+  const generationRef = useRef<number | null>(null)
 
   useEffect(() => {
     if (!runtime) {
       return
     }
     let cancelled = false
-    let generation: number | null = null
+    function showFailure(err: unknown) {
+      if (cancelled) {
+        return
+      }
+      const message = err instanceof Error ? err.message : String(err)
+      setError(
+        /not found|unknown command/i.test(message)
+          ? `${message} Restart Velocity Desktop so backup is available.`
+          : message,
+      )
+    }
+    function stopPolling() {
+      if (timerRef.current !== null) {
+        window.clearInterval(timerRef.current)
+        timerRef.current = null
+      }
+    }
     void startConsoleBackup(console.id)
       .then((started) => {
-        generation = started.generation
+        generationRef.current = started.generation
         if (cancelled) {
           void cancelBackup(started.generation).catch(() => undefined)
           return
         }
         setStatus(started)
-        setError(started.error)
+        if (started.error) {
+          setError(started.error)
+          return
+        }
+        timerRef.current = window.setInterval(() => {
+          void backupStatus()
+            .then((next) => {
+              if (cancelled) {
+                return
+              }
+              setStatus(next)
+              if (next.error) {
+                setError(next.error)
+              }
+              if (next.done || next.error) {
+                stopPolling()
+              }
+            })
+            .catch((err: unknown) => {
+              stopPolling()
+              showFailure(err)
+            })
+        }, 400)
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err))
-        }
+        showFailure(err)
       })
-    const timer = window.setInterval(() => {
-      void backupStatus()
-        .then((next) => {
-          if (!cancelled) {
-            setStatus(next)
-            if (next.error) {
-              setError(next.error)
-            }
-          }
-        })
-        .catch((err: unknown) => {
-          if (!cancelled) {
-            setError(err instanceof Error ? err.message : String(err))
-          }
-        })
-    }, 400)
     return () => {
       cancelled = true
-      window.clearInterval(timer)
+      stopPolling()
+      const generation = generationRef.current
+      generationRef.current = null
       if (generation !== null) {
         void cancelBackup(generation).catch(() => undefined)
       }
