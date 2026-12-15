@@ -1,0 +1,92 @@
+export type DesktopSettings = {
+  libraryPath: string | null
+  backupPath: string | null
+  pairingKeyHelper?: string | null
+  pairingApiUrl?: string | null
+  pairingApiToken?: string
+  pairingApiTokenSet?: boolean
+}
+
+export type CoreStatus = {
+  appName: string
+  appVersion: string
+  coreApiVersion: string
+  localMode: boolean
+  sqliteReady: boolean
+  dataDir: string
+  dbPath: string
+  settings: DesktopSettings
+  consoleCount: number
+  libraryCount: number
+  activeJobs: number
+  backupCount: number
+  workerAvailable: boolean
+}
+
+export type ActivityEvent = {
+  id: number
+  createdAt: string
+  kind: string
+  message: string
+}
+
+export type ConsoleRecord = {
+  id: string
+  address: string
+  port: number
+  name: string
+  source: string
+  kind: string
+  linkState: string
+  engineRunning: boolean
+  reachable: boolean
+  environment: string | null
+  managerVersion: string | null
+  adapter: string | null
+  payload: string | null
+  hostId: string | null
+  hostType: string | null
+  firmware: string | null
+  firmwareLabel: string | null
+  accountSaved: boolean
+  accountHint: string | null
+  linkMethod: string | null
+  standby: boolean
+  hardwareVerified: boolean
+  lastSeenAt: string | null
+  lastBeaconAt: string | null
+  lastProbeAt: string | null
+  pairedAt: string | null
+  lastError: string | null
+  createdAt: string
+  managerRunning: boolean
+  managerPort: number | null
+}
+
+export type UsbAccount = {
+  hint: string
+  hex: string
+}
+
+export type PairingStatus = {
+  active: boolean
+  consoleId: string | null
+  consoleName: string | null
+  searchSeen: boolean
+  connected: boolean
+  paired: boolean
+  message: string
+  error: string | null
+  generation: number
+}
+
+export type LibrarySave = {
+  id: string
+  titleId: string | null
+  titleName: string
+  saveName: string
+  platform: string | null
+  source: string
+  path: string
+  coverDataUrl: string | null
+}

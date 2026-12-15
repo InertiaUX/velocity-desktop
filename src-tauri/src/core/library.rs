@@ -1,0 +1,596 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use super::consoles;
+use super::probe;
+use super::settings;
+use super::sfo;
+use crate::error::CoreError;
+
+const MAX_DEPTH: usize = 8;
+const MAX_ITEMS: usize = 400;
+const MAX_COVER_BYTES: u64 = 2 * 1024 * 1024;
+const IMAGE_SCAN_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibrarySave {
+    pub id: String,
+    pub title_id: Option<String>,
+    pub title_name: String,
+    pub save_name: String,
+    pub platform: Option<String>,
+    pub source: String,
+    pub path: String,
+    pub cover_data_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManagerSaves {
+    saves: Vec<ManagerSave>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManagerSave {
+    id: String,
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
+    title_id: Option<String>,
+    #[serde(default)]
+    title_name: Option<String>,
+    #[serde(default)]
+    save_name: Option<String>,
+    #[serde(default)]
+    has_cover: Option<bool>,
+}
+
+pub fn list(conn: &Connection) -> Result<Vec<LibrarySave>, CoreError> {
+    let settings = settings::load(conn)?;
+    let mut saves = Vec::new();
+    if let Some(path) = settings.library_path.as_deref() {
+        scan_folder(Path::new(path), &mut saves)?;
+    }
+    append_manager_saves(conn, &mut saves)?;
+    saves.sort_by(|left, right| {
+        left.title_name
+            .to_lowercase()
+            .cmp(&right.title_name.to_lowercase())
+            .then(left.save_name.cmp(&right.save_name))
+    });
+    Ok(saves)
+}
+
+pub fn folder_count(conn: &Connection) -> Result<u32, CoreError> {
+    let settings = settings::load(conn)?;
+    let mut saves = Vec::new();
+    if let Some(path) = settings.library_path.as_deref() {
+        scan_folder(Path::new(path), &mut saves)?;
+    }
+    Ok(saves.len() as u32)
+}
+
+fn scan_folder(root: &Path, saves: &mut Vec<LibrarySave>) -> Result<(), CoreError> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    walk(root, root, 0, saves)
+}
+
+fn walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    saves: &mut Vec<LibrarySave>,
+) -> Result<(), CoreError> {
+    if saves.len() >= MAX_ITEMS || depth > MAX_DEPTH {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    let mut children = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            children.push(path);
+        } else if path.is_file() {
+            files.push(path);
+        }
+    }
+
+    if is_save_tree(dir) {
+        saves.push(save_from_tree(root, dir)?);
+        return Ok(());
+    }
+
+    for file in files {
+        if saves.len() >= MAX_ITEMS {
+            return Ok(());
+        }
+        if is_save_image(&file) {
+            saves.push(save_from_image(root, &file)?);
+        }
+    }
+
+    for child in children {
+        walk(root, &child, depth + 1, saves)?;
+    }
+    Ok(())
+}
+
+fn is_save_tree(dir: &Path) -> bool {
+    find_sfo(dir).is_some() || dir.join("sce_sys").is_dir()
+}
+
+fn is_save_image(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.ends_with(".bin") {
+        if let Ok(meta) = path.metadata() {
+            if meta.len() == 32 || meta.len() == 96 {
+                return false;
+            }
+        }
+    }
+    name.starts_with("sdimg_")
+        || name.ends_with(".bin")
+        || name == "ps5image"
+        || name.ends_with(".sdimg")
+}
+
+fn save_from_tree(root: &Path, dir: &Path) -> Result<LibrarySave, CoreError> {
+    let sfo_path = find_sfo(dir);
+    let sfo_bytes = sfo_path.as_ref().and_then(|path| fs::read(path).ok());
+    let doc = sfo_bytes.as_deref().and_then(sfo::parse);
+    let title_id = title_id_from(doc.as_ref(), sfo_bytes.as_deref(), dir);
+    let title_name = title_name_from(doc.as_ref(), title_id.as_deref(), dir);
+    let save_name = save_name_from(doc.as_ref(), dir);
+    let cover = cover_from_dir(dir);
+    Ok(LibrarySave {
+        id: path_id(root, dir),
+        platform: platform_from(title_id.as_deref()),
+        title_id,
+        title_name,
+        save_name,
+        source: "folder".into(),
+        path: dir.to_string_lossy().into_owned(),
+        cover_data_url: cover,
+    })
+}
+
+fn save_from_image(root: &Path, file: &Path) -> Result<LibrarySave, CoreError> {
+    let bytes = read_prefix(file, IMAGE_SCAN_BYTES).unwrap_or_default();
+    let doc = sfo::parse_embedded(&bytes);
+    let title_id = title_id_from(doc.as_ref(), Some(&bytes), file);
+    let title_name = title_name_from(doc.as_ref(), title_id.as_deref(), file);
+    let save_name = image_save_name(file);
+    Ok(LibrarySave {
+        id: path_id(root, file),
+        platform: platform_from(title_id.as_deref()).or_else(|| image_platform(&bytes)),
+        title_id,
+        title_name,
+        save_name,
+        source: "folder".into(),
+        path: file.to_string_lossy().into_owned(),
+        cover_data_url: None,
+    })
+}
+
+fn title_id_from(
+    doc: Option<&sfo::SfoDocument>,
+    bytes: Option<&[u8]>,
+    path: &Path,
+) -> Option<String> {
+    if let Some(value) = doc.and_then(|doc| doc.get("TITLE_ID")) {
+        if sfo::looks_like_title_id(value) {
+            return Some(value.to_string());
+        }
+    }
+    if let Some(raw) = doc.and_then(|doc| doc.raw("PARAMS")) {
+        if let Some(found) = sfo::find_title_id(raw) {
+            return Some(found);
+        }
+    }
+    if let Some(bytes) = bytes {
+        if let Some(found) = sfo::find_title_id(bytes) {
+            return Some(found);
+        }
+    }
+    ancestor_title_id(path)
+}
+
+fn title_name_from(doc: Option<&sfo::SfoDocument>, title_id: Option<&str>, path: &Path) -> String {
+    for key in ["TITLE", "MAINTITLE", "SUBTITLE"] {
+        if let Some(value) = doc.and_then(|doc| doc.get(key)) {
+            if is_readable_name(value) {
+                return value.to_string();
+            }
+        }
+    }
+    if let Some(raw) = doc.and_then(|doc| doc.raw("PARAMS")) {
+        if let Some(name) = readable_ascii_name(raw) {
+            return name;
+        }
+    }
+    title_id
+        .map(str::to_string)
+        .or_else(|| {
+            path.file_name()
+                .map(|value| value.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "Save".into())
+}
+
+fn save_name_from(doc: Option<&sfo::SfoDocument>, dir: &Path) -> String {
+    if let Some(value) = doc.and_then(|doc| doc.get("SAVEDATA_DIRECTORY")) {
+        if is_readable_name(value) {
+            return value.to_string();
+        }
+    }
+    dir.file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "save".into())
+}
+
+fn image_save_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "save".into());
+    name.strip_prefix("sdimg_")
+        .or_else(|| name.strip_prefix("SDIMG_"))
+        .unwrap_or(&name)
+        .to_string()
+}
+
+fn platform_from(title_id: Option<&str>) -> Option<String> {
+    let title_id = title_id?;
+    if title_id.starts_with("PPSA") {
+        Some("ps5".into())
+    } else if title_id.starts_with("CUSA") || title_id.starts_with("PCSA") {
+        Some("ps4".into())
+    } else {
+        None
+    }
+}
+
+fn image_platform(bytes: &[u8]) -> Option<String> {
+    match bytes.first().copied() {
+        Some(0x02) => Some("ps5".into()),
+        Some(0x01) => Some("ps4".into()),
+        _ => None,
+    }
+}
+
+fn ancestor_title_id(path: &Path) -> Option<String> {
+    for ancestor in path.ancestors().skip(1).take(4) {
+        if let Some(name) = ancestor.file_name().and_then(|value| value.to_str()) {
+            if sfo::looks_like_title_id(name) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_sfo(dir: &Path) -> Option<PathBuf> {
+    for candidate in [
+        dir.join("sce_sys").join("param.sfo"),
+        dir.join("sce_sys").join("PARAM.SFO"),
+        dir.join("PARAM.SFO"),
+        dir.join("param.sfo"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn cover_from_dir(dir: &Path) -> Option<String> {
+    for candidate in [
+        dir.join("sce_sys").join("icon0.png"),
+        dir.join("sce_sys").join("ICON0.PNG"),
+        dir.join("icon0.png"),
+        dir.join("sce_sys").join("icon1.png"),
+    ] {
+        if let Some(url) = cover_data_url(&candidate) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn cover_data_url(path: &Path) -> Option<String> {
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_COVER_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let mime = image_mime(&bytes)?;
+    Some(format!("data:{mime};base64,{}", b64(&bytes)))
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else {
+        None
+    }
+}
+
+fn is_readable_name(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && value.len() <= 80
+        && value.chars().all(|ch| !ch.is_control() && ch != '\u{FFFD}')
+}
+
+fn readable_ascii_name(bytes: &[u8]) -> Option<String> {
+    let mut current = Vec::new();
+    let mut names = Vec::new();
+    for byte in bytes {
+        if byte.is_ascii_graphic() || *byte == b' ' {
+            current.push(*byte);
+        } else if current.len() >= 4 {
+            names.push(String::from_utf8_lossy(&current).trim().to_string());
+            current.clear();
+        } else {
+            current.clear();
+        }
+    }
+    if current.len() >= 4 {
+        names.push(String::from_utf8_lossy(&current).trim().to_string());
+    }
+    names.into_iter().find(|name| {
+        is_readable_name(name)
+            && !sfo::looks_like_title_id(name)
+            && name.chars().any(|ch| ch.is_ascii_alphabetic())
+    })
+}
+
+fn path_id(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    format!("folder:{}", rel.to_string_lossy())
+}
+
+fn read_prefix(path: &Path, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; max];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+fn append_manager_saves(conn: &Connection, saves: &mut Vec<LibrarySave>) -> Result<(), CoreError> {
+    for console in consoles::list_all(conn)? {
+        if saves.len() >= MAX_ITEMS {
+            break;
+        }
+        if console.kind == "playstation" || !console.engine_running {
+            continue;
+        }
+        if console.environment.as_deref() == Some("host-preview") {
+            continue;
+        }
+        let Ok(ip) = console.address.parse() else {
+            continue;
+        };
+        let Ok(body) = probe::get_bytes(
+            ip,
+            console.port,
+            "/v1/saves",
+            Duration::from_millis(1200),
+            256 * 1024,
+        ) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<ManagerSaves>(&body) else {
+            continue;
+        };
+        for save in parsed.saves {
+            if saves.len() >= MAX_ITEMS {
+                break;
+            }
+            let title_id = save.title_id.filter(|value| !value.is_empty()).or_else(|| {
+                save.title_name
+                    .clone()
+                    .filter(|value| sfo::looks_like_title_id(value))
+            });
+            let title_name = save
+                .title_name
+                .filter(|value| is_readable_name(value))
+                .or_else(|| title_id.clone())
+                .unwrap_or_else(|| save.id.clone());
+            let cover = if save.has_cover.unwrap_or(false) {
+                manager_cover(ip, console.port, &save.id)
+            } else {
+                manager_cover(ip, console.port, &save.id)
+            };
+            saves.push(LibrarySave {
+                id: format!("manager:{}:{}", console.id, save.id),
+                title_id,
+                title_name,
+                save_name: save.save_name.unwrap_or_else(|| save.id.clone()),
+                platform: save.platform,
+                source: format!("{}:{}", console.address, console.port),
+                path: format!("http://{}:{}/", console.address, console.port),
+                cover_data_url: cover,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn manager_cover(ip: std::net::Ipv4Addr, port: u16, save_id: &str) -> Option<String> {
+    for rel in ["sce_sys/icon0.png", "icon0.png", "sce_sys/icon1.png"] {
+        let path = format!("/v1/saves/{save_id}/files/{rel}");
+        let Ok(bytes) = probe::get_bytes(
+            ip,
+            port,
+            &path,
+            Duration::from_millis(800),
+            MAX_COVER_BYTES as usize,
+        ) else {
+            continue;
+        };
+        if let Some(mime) = image_mime(&bytes) {
+            return Some(format!("data:{mime};base64,{}", b64(&bytes)));
+        }
+    }
+    None
+}
+
+fn b64(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let a = chunk[0] as u32;
+        let b = chunk.get(1).copied().unwrap_or(0) as u32;
+        let c = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (a << 16) | (b << 8) | c;
+        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::db;
+    use crate::core::settings::{self, DesktopSettings};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir() -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("velocity-library-{stamp}"));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn write_sfo(path: &Path) {
+        let keys = b"TITLE\0TITLE_ID\0PARAMS\0";
+        let title = b"Library Game\0";
+        let title_id = b"sd\0";
+        let params = b"xxxxPPSA01547yyyyGTA TEST\0";
+        let key_off = 20 + 48;
+        let data_off = key_off + keys.len() as u32;
+        let mut out = vec![0u8; data_off as usize];
+        out[..4].copy_from_slice(b"\x00PSF");
+        out[8..12].copy_from_slice(&key_off.to_le_bytes());
+        out[12..16].copy_from_slice(&data_off.to_le_bytes());
+        out[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let entries = [
+            (0u16, title.len() as u32, 0u32),
+            (6u16, title_id.len() as u32, title.len() as u32),
+            (
+                15u16,
+                params.len() as u32,
+                (title.len() + title_id.len()) as u32,
+            ),
+        ];
+        for (i, (key_rel, data_len, data_rel)) in entries.iter().enumerate() {
+            let idx = 20 + i * 16;
+            out[idx..idx + 2].copy_from_slice(&key_rel.to_le_bytes());
+            out[idx + 3] = 0x02;
+            out[idx + 4..idx + 8].copy_from_slice(&data_len.to_le_bytes());
+            out[idx + 8..idx + 12].copy_from_slice(&data_rel.to_le_bytes());
+        }
+        out[key_off as usize..].copy_from_slice(keys);
+        out.extend_from_slice(title);
+        out.extend_from_slice(title_id);
+        out.extend_from_slice(params);
+        fs::create_dir_all(path.parent().expect("parent")).expect("sce_sys");
+        fs::write(path, out).expect("write sfo");
+    }
+
+    #[test]
+    fn scans_tree_for_ppsa_and_cover() {
+        let root = temp_dir();
+        let save = root.join("slot");
+        write_sfo(&save.join("sce_sys").join("param.sfo"));
+        fs::write(
+            save.join("sce_sys").join("icon0.png"),
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3],
+        )
+        .expect("cover");
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        db::migrate(&conn).expect("migrate");
+        settings::update(
+            &conn,
+            DesktopSettings {
+                library_path: Some(root.to_string_lossy().into_owned()),
+                backup_path: None,
+                ..DesktopSettings::default()
+            },
+        )
+        .expect("settings");
+        let saves = list(&conn).expect("list");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0].title_id.as_deref(), Some("PPSA01547"));
+        assert_eq!(saves[0].title_name, "Library Game");
+        assert!(
+            saves[0]
+                .cover_data_url
+                .as_deref()
+                .is_some_and(|url| url.starts_with("data:image/png;base64,"))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn encrypted_image_uses_parent_ppsa_folder() {
+        let root = temp_dir();
+        let title = root.join("PPSA01547");
+        fs::create_dir_all(&title).expect("title dir");
+        fs::write(title.join("sdimg_SAVEDATA1"), [0x02, 0, 0, 0, 1, 2, 3, 4]).expect("image");
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        db::migrate(&conn).expect("migrate");
+        settings::update(
+            &conn,
+            DesktopSettings {
+                library_path: Some(root.to_string_lossy().into_owned()),
+                backup_path: None,
+                ..DesktopSettings::default()
+            },
+        )
+        .expect("settings");
+        let saves = list(&conn).expect("list");
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0].title_id.as_deref(), Some("PPSA01547"));
+        assert_eq!(saves[0].save_name, "SAVEDATA1");
+        assert!(saves[0].cover_data_url.is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+}

@@ -1,0 +1,72 @@
+# Velocity Desktop architecture
+
+Velocity Desktop is the computer control panel for PlayStation save management. The window is a React interface. The durable work lives in a Rust core.
+
+## Responsibilities
+
+| Layer | Owns |
+| --- | --- |
+| React UI | Navigation, console registry views, settings forms, later library and job views |
+| Tauri commands | The only bridge from the window to the core |
+| Rust core | App data paths, SQLite, settings, console discovery, later library, jobs, backups |
+| Velocity Worker | Save processing |
+| Console manager | On-console transfer, the dashboard on port 8888, and the UDP presence beacon on port 8798 |
+
+The React window does not parse saves, talk to consoles, or run decrypt/encrypt/resign jobs.
+
+## Local data
+
+The core stores metadata in the app local data directory:
+
+- `velocity.db` for settings, activity, and consoles
+- later tables for library items, jobs, and backups
+
+Save files themselves stay in folders the user chooses. See `docs/decisions/0002-local-save-folder.md`.
+
+## Core commands
+
+Version `0.3.9`:
+
+- `core_status`
+- `get_settings`
+- `update_settings`
+- `list_activity`
+- `list_consoles`
+- `add_console`
+- `discover_consoles`
+- `refresh_consoles`
+- `probe_console`
+- `discover_playstations`
+- `add_playstation`
+- `find_usb_accounts`
+- `link_console`
+- `start_pairing`
+- `pairing_status`
+- `cancel_pairing`
+- `unpair_console`
+- `forget_console`
+
+Unknown folders are rejected. Paths must be absolute existing directories. Console addresses must be loopback, private, or link-local IPv4.
+
+## Console discovery
+
+Desktop listens for the manager UDP beacon on port 8798, then confirms the source address with `GET /v1/status`. Manual add and a local HTTP scan cover networks that block broadcast.
+
+A running host preview can be found on `127.0.0.1:8888`. That is not a hardware result. See `docs/decisions/0011-console-discovery.md`.
+
+## Stock PlayStation linking
+
+Desktop can also find a PlayStation with PlayStation device discovery, save that console, and pair it to a PSN account from the selected console. Saved PlayStations are checked again in the background so the Consoles page can keep showing whether they still answer. The account ID stays in the local database. See `docs/decisions/0013-stock-console-linking.md`.
+
+Linking does not move saves. Pairing a PlayStation opens a one-step popup and starts the pairing network service only after Pair is clicked. The first pairing step is opening Data Transfer in PS5 Settings. The listener uses the same pairing ports on macOS, Windows, and Linux. If a Velocity manager also answers on that same PlayStation address, Desktop keeps one console row for the PlayStation. Search or TCP connect does not mark the console paired. The pairing popup stays on the wait step after the console connects. It shows that pairing is waiting on the Velocity API. Desktop then runs the Data Transfer handshake and tries to read the 32-byte pairing identifier from the console's encrypted request. That needs session keys from a velocity-engine worker for that PlayStation. Desktop submits a `pairing-keys` job to the saved API URL with the saved submit token, then reads the job result. Without a token or a worker result the identifier stays unread and the popup stays on Not saved. Saving the PSN account still finishes pairing on this computer and stores the same kind of identifier, derived from that account ID. The capture code lives in `src-tauri/src/core/pairing_dt.rs`. Hardware and Data Transfer success stay unclaimed. See `docs/decisions/0014-pairing-network-service.md` and `docs/decisions/0019-api-pairing-keys.md`.
+
+## Later connections
+
+- Library: import, inspect, organize, export, keep originals
+- Processing: worker capability discovery and job submit/status
+- Backups: versioned local copies, restore verification
+- Save transfer to a linked stock PlayStation
+- Dashboard: open `http://<ps5-ip>:8888` after presence is known
+- Optional Velocity API: remote help only, never required for local mode
+
+Hardware and console success stay unclaimed until a recorded run.
