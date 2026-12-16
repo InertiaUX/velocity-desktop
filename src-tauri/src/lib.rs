@@ -59,6 +59,7 @@ pub fn run() {
             commands::rename_console,
             commands::forget_console,
             commands::start_console_backup,
+            commands::backup_folder_space,
             commands::backup_status,
             commands::cancel_backup,
             commands::choose_console_backup,

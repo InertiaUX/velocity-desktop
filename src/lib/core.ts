@@ -139,6 +139,10 @@ export async function startConsoleBackup(id: string): Promise<BackupStatus> {
   return invoke<BackupStatus>('start_console_backup', { id })
 }
 
+export async function backupFolderSpace(): Promise<number> {
+  return invoke<number>('backup_folder_space')
+}
+
 export async function backupStatus(): Promise<BackupStatus> {
   return invoke<BackupStatus>('backup_status')
 }

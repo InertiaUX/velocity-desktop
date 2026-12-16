@@ -4,11 +4,24 @@ import { EmptyState } from '../components/EmptyState'
 import { Loading } from '../components/Loading'
 import { PathLink } from '../components/PathLink'
 import { RestoreWizard } from '../components/RestoreWizard'
-import { listBackupRuns, pickFolder } from '../lib/core'
+import { backupFolderSpace, listBackupRuns, pickFolder } from '../lib/core'
 import type { BackupRun } from '../lib/types'
 import { useDesktop } from '../state/context'
 
 const DEFAULT_COMPUTER_NAME = 'Velocity Pairing'
+
+function formatFree(size: number): string {
+  if (size < 1024) {
+    return `${size} B`
+  }
+  if (size < 1024 * 1024) {
+    return `${(size / 1024).toFixed(1)} KB`
+  }
+  if (size < 1024 * 1024 * 1024) {
+    return `${(size / (1024 * 1024)).toFixed(1)} MB`
+  }
+  return `${(size / (1024 * 1024 * 1024)).toFixed(1)} GB`
+}
 
 export function DataTransferPage() {
   const { status, runtime, consoles, saveSettings } = useDesktop()
@@ -24,6 +37,7 @@ export function DataTransferPage() {
   const [downloadOpen, setDownloadOpen] = useState(false)
   const [uploadPath, setUploadPath] = useState<string | null>(null)
   const [uploadOpen, setUploadOpen] = useState(false)
+  const [freeBytes, setFreeBytes] = useState<number | null>(null)
   const queryKey = `${runtime}:${status?.backupCount ?? 0}`
   const [seenQuery, setSeenQuery] = useState(queryKey)
   if (seenQuery !== queryKey) {
@@ -43,6 +57,28 @@ export function DataTransferPage() {
   useEffect(() => {
     setNameDraft(computerName)
   }, [computerName])
+
+  useEffect(() => {
+    if (!runtime || !backupPath) {
+      setFreeBytes(null)
+      return
+    }
+    let cancelled = false
+    void backupFolderSpace()
+      .then((bytes) => {
+        if (!cancelled) {
+          setFreeBytes(bytes)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFreeBytes(null)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [runtime, backupPath, downloadOpen])
 
   useEffect(() => {
     if (!runtime) {
@@ -172,10 +208,19 @@ export function DataTransferPage() {
                   'Choose a backup folder in Settings first.'
                 )}
               </p>
+              {backupPath && freeBytes !== null ? (
+                <p className="muted">{formatFree(freeBytes)} free on this drive.</p>
+              ) : null}
+              {backupPath && freeBytes === 0 ? (
+                <p className="error">
+                  The backup folder has no free space. Free up space on that drive, or choose a
+                  different backup folder that has enough room.
+                </p>
+              ) : null}
               <button
                 className="btn"
                 type="button"
-                disabled={!runtime || !backupPath}
+                disabled={!runtime || !backupPath || freeBytes === 0}
                 onClick={() => setDownloadOpen(true)}
               >
                 Start download
@@ -275,7 +320,19 @@ export function DataTransferPage() {
           key={chosen.id}
           console={chosen}
           runtime={Boolean(runtime)}
+          backupPath={backupPath ?? null}
           onClose={() => setDownloadOpen(false)}
+          onChangeFolder={async () => {
+            const selected = await pickFolder('Choose backup folder')
+            if (!selected || !status) {
+              return false
+            }
+            await saveSettings({
+              libraryPath: status.settings.libraryPath,
+              backupPath: selected,
+            })
+            return true
+          }}
         />
       ) : null}
       {uploadOpen && chosen ? (

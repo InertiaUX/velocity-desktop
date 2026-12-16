@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { save as pickSavePath } from '@tauri-apps/plugin-dialog'
-import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener'
+import { revealItemInDir } from '@tauri-apps/plugin-opener'
 import {
   cancelSaveJob,
   listAccounts,
@@ -18,8 +18,6 @@ type GameSavesModalProps = {
   runtime: boolean
   onClose: () => void
 }
-
-type PromptChoice = 'open' | 'later'
 
 function finishedLine(operation: string): string {
   if (operation === 'encrypt') {
@@ -57,9 +55,9 @@ function resultFileName(saveName: string, operation: string, outputPath: string)
   const ext = dot > 0 ? base.slice(dot) : ''
   const stem = (saveName || 'save').replace(/[\\/:*?"<>|]/g, '').trim() || 'save'
   const kind =
-    operation === 'decrypt'
+    operation === 'decrypt' || (operation === 'resign' && (base.endsWith('.zip') || base.includes('save-tree')))
       ? 'decrypted'
-      : operation === 'encrypt'
+      : operation === 'encrypt' || operation === 'resign'
         ? 'encrypted'
         : operation === 'reregion'
           ? 'region'
@@ -123,12 +121,10 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
   const [action, setAction] = useState<string | null>(null)
   const [job, setJob] = useState<SaveJob | null>(null)
   const [busy, setBusy] = useState(false)
-  const [prompt, setPrompt] = useState<'open' | null>(null)
   const [savedAt, setSavedAt] = useState<{ label: string; path: string } | null>(null)
   const [sort, setSort] = useState<SaveSort>('name')
   const [error, setError] = useState<string | null>(null)
   const alive = useRef(true)
-  const promptWait = useRef<((choice: PromptChoice) => void) | null>(null)
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -143,8 +139,6 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
   useEffect(() => {
     return () => {
       alive.current = false
-      promptWait.current?.('later')
-      promptWait.current = null
     }
   }, [])
 
@@ -201,7 +195,6 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
     setTitleId('')
     setAction(null)
     setJob(null)
-    setPrompt(null)
     setSavedAt(null)
     setError(null)
   }
@@ -213,19 +206,6 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
         : [...current, save.id],
     )
     setError(null)
-  }
-
-  function ask(): Promise<PromptChoice> {
-    setPrompt('open')
-    return new Promise((resolve) => {
-      promptWait.current = resolve
-    })
-  }
-
-  function answer(choice: PromptChoice) {
-    setPrompt(null)
-    promptWait.current?.(choice)
-    promptWait.current = null
   }
 
   async function waitUntilDone(id: number): Promise<SaveJob | null> {
@@ -255,7 +235,6 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
     setBusy(true)
     setError(null)
     setAction(operation)
-    setPrompt(null)
     try {
       for (const save of chosen) {
         if (!alive.current) {
@@ -288,20 +267,6 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
         }
         if (!finished.outputPath) {
           setError('Velocity finished, but the result did not come back.')
-          continue
-        }
-        if (finished.operation === 'resign') {
-          const choice = await ask()
-          if (!alive.current) {
-            return
-          }
-          if (choice === 'open') {
-            try {
-              await openPath(finished.outputPath)
-            } catch (err) {
-              setError(err instanceof Error ? err.message : String(err))
-            }
-          }
           continue
         }
         const folder = folderOf(save.path)
@@ -471,12 +436,18 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                 <p className="muted">Add an account in Accounts before re-signing.</p>
               )}
               {needsDecrypt ? (
-                <p className="muted">Decrypt this save before re-signing it or changing its region.</p>
-              ) : null}
+                <p className="muted">
+                  An encrypted save can be re-signed. Decrypt it first if you want to change the region.
+                </p>
+              ) : (
+                <p className="muted">
+                  A decrypted save is encrypted, re-signed, then decrypted again.
+                </p>
+              )}
               <button
                 className={actionClass('resign')}
                 type="button"
-                disabled={!runtime || busy || accountHex === '' || needsDecrypt}
+                disabled={!runtime || busy || accountHex === ''}
                 onClick={() => void run('resign')}
               >
                 Re-sign
@@ -510,7 +481,7 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
             </div>
           )}
         </div>
-        {screen === 'job' && (running || job || prompt || savedAt || error) ? (
+        {screen === 'job' && (running || job || savedAt || error) ? (
           <div
             className={
               job?.state === 'failed' || error
@@ -523,7 +494,7 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
           >
             {running && job ? <Loading label={job.phase || 'Working on the save.'} /> : null}
             {job && job.state === 'failed' && job.error ? <p className="error">{job.error}</p> : null}
-            {job && job.state === 'completed' && !prompt ? (
+            {job && job.state === 'completed' ? (
               <p>
                 <strong>{finishedLine(job.operation)}</strong>{' '}
                 {savedAt ? (
@@ -534,19 +505,6 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                   job.summary || job.phase
                 )}
               </p>
-            ) : null}
-            {prompt === 'open' ? (
-              <div className="save-actions">
-                <p>Open the finished save?</p>
-                <div className="btn-row">
-                  <button className="btn btn-small" type="button" onClick={() => answer('open')}>
-                    Open
-                  </button>
-                  <button className="btn btn-small" type="button" onClick={() => answer('later')}>
-                    Not now
-                  </button>
-                </div>
-              </div>
             ) : null}
             {error ? <p className="error">{error}</p> : null}
           </div>
@@ -575,7 +533,6 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
               type="button"
               onClick={() => {
                 setScreen('pick')
-                setPrompt(null)
                 setError(null)
               }}
             >

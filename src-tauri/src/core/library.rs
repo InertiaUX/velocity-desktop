@@ -389,7 +389,7 @@ fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn is_readable_name(value: &str) -> bool {
+pub(crate) fn is_readable_name(value: &str) -> bool {
     let value = value.trim();
     !value.is_empty()
         && value.len() <= 80

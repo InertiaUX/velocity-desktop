@@ -5,6 +5,19 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.1.3',
+    notes: [
+      'A decrypted save is encrypted, re-signed, then decrypted again. An encrypted save is re-signed and stays encrypted.',
+      'A save listed from the console runs on that manager, and the finished file can be saved.',
+      'Download lists each save with the game name when Velocity has one, and the ID stays visible.',
+      'The download popup stays on screen when the save list is long.',
+      'While a save is copying, the popup shows how much has arrived, the current file, and time left when that can be estimated.',
+      'On macOS, the app icon is rounded like the other apps in the Dock.',
+      'Download checks that the backup folder has room for the saves you choose. If it does not, you can free up space or pick another folder.',
+      'Find PlayStations keeps listening on Windows, so an answering PS5 can be saved with its console name.',
+    ],
+  },
+  {
     version: '0.1.2',
     notes: [
       'Saves in your library are marked Encrypted or Decrypted.',
