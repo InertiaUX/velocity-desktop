@@ -523,6 +523,18 @@ span.path-link {
   grid-template-rows: minmax(0, 1fr) auto auto;
 }
 
+.modal-download {
+  width: min(640px, 100%);
+  max-height: calc(100dvh - 48px);
+  overflow: hidden;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.modal-download-head {
+  display: grid;
+  gap: 8px;
+}
+
 .job-status {
   display: grid;
   gap: 8px;
@@ -582,8 +594,64 @@ span.path-link {
 }
 
 .save-picker {
-  max-height: 280px;
-  overflow: auto;
+  max-height: none;
+  overflow: visible;
+}
+
+.transfer-wait {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+.transfer-wait-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.transfer-wait-head p {
+  margin: 0;
+}
+
+.transfer-bar {
+  height: 8px;
+  border-radius: 99px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.transfer-bar-value {
+  height: 100%;
+  width: 0;
+  background: var(--cyan);
+}
+
+.transfer-bar.is-indeterminate .transfer-bar-value {
+  width: 36%;
+  animation: transfer-slide 1.2s ease-in-out infinite;
+}
+
+.transfer-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+
+.download-space {
+  display: grid;
+  gap: 6px;
+}
+
+@keyframes transfer-slide {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
 }
 
 .save-picker .save-list-item {

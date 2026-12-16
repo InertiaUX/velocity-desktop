@@ -8,6 +8,7 @@ use crate::core::db;
 use crate::core::discover;
 use crate::core::library::{self, LibrarySave};
 use crate::core::backup::{self, BackupRun, BackupStatus};
+use crate::core::paths;
 use crate::core::restore::RestoreStatus;
 use crate::core::save_jobs::{self, SaveJob, SaveJobRequest};
 use crate::core::pairing::{self, PairingStatus};
@@ -453,6 +454,13 @@ pub fn confirm_console_backup(
     generation: u64,
 ) -> Result<BackupStatus, String> {
     state.backup.confirm_ready(generation).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn backup_folder_space(state: State<'_, CoreState>) -> Result<u64, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    let root = backup::backup_root(&conn).map_err(String::from)?;
+    paths::available_bytes(&root).map_err(Into::into)
 }
 
 #[tauri::command]

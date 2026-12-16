@@ -8,7 +8,7 @@ import {
   startConsoleBackup,
 } from '../lib/core'
 import { PathLink } from './PathLink'
-import type { BackupStatus, ConsoleRecord } from '../lib/types'
+import type { BackupChoice, BackupStatus, ConsoleRecord } from '../lib/types'
 
 function PowerCountdown({
   deadlineMs,
@@ -57,19 +57,91 @@ function formatSize(size: number): string {
   if (size < 1024 * 1024) {
     return `${(size / 1024).toFixed(1)} KB`
   }
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`
+  if (size < 1024 * 1024 * 1024) {
+    return `${(size / (1024 * 1024)).toFixed(1)} MB`
+  }
+  return `${(size / (1024 * 1024 * 1024)).toFixed(1)} GB`
+}
+
+function formatRate(bytesPerSecond: number): string {
+  return `${formatSize(bytesPerSecond)}/s`
+}
+
+function formatEta(seconds: number): string {
+  if (seconds < 60) {
+    return `about ${Math.max(1, Math.round(seconds))} seconds left`
+  }
+  const minutes = Math.round(seconds / 60)
+  return minutes === 1 ? 'about 1 minute left' : `about ${minutes} minutes left`
+}
+
+function choiceLabel(choice: BackupChoice): string {
+  return choice.titleName?.trim() || choice.title
+}
+
+function choiceMeta(choice: BackupChoice): string {
+  const id = choice.titleId?.trim() || choice.title
+  const parts = [
+    choice.titleName?.trim() ? id : 'Game name not found',
+    choice.downloaded ? 'Copied' : choice.owner,
+    formatSize(choice.size),
+  ]
+  return parts.join(' · ')
+}
+
+function nextTransferRate(
+  samples: { at: number; bytes: number }[],
+  bytes: number,
+): { samples: { at: number; bytes: number }[]; rate: number | null } {
+  const now = Date.now()
+  const next = [...samples, { at: now, bytes }].filter((sample) => now - sample.at <= 4000)
+  const first = next[0]
+  const last = next[next.length - 1]
+  if (first && last && last.at - first.at >= 800 && last.bytes > first.bytes) {
+    return { samples: next, rate: ((last.bytes - first.bytes) * 1000) / (last.at - first.at) }
+  }
+  return { samples: next, rate: null }
+}
+
+const DOWNLOAD_HEADROOM = 8 * 1024 * 1024
+
+function selectedSize(choices: BackupChoice[], ids: number[]): number {
+  return choices
+    .filter((choice) => ids.includes(choice.id) && !choice.downloaded)
+    .reduce((total, choice) => total + choice.size, 0)
+}
+
+function spaceWarning(path: string | null, needed: number, free: number | null): string | null {
+  if (free === null || needed <= 0) {
+    return null
+  }
+  const required = needed + DOWNLOAD_HEADROOM
+  if (free >= required) {
+    return null
+  }
+  const folder = path ?? 'this backup folder'
+  return `The backup folder ${folder} has ${formatSize(free)} free. These saves need ${formatSize(required)}. Free up space on that drive, or choose a different backup folder that has enough room.`
 }
 
 type BackupWizardProps = {
   console: ConsoleRecord
   runtime: boolean
+  backupPath: string | null
   onClose: () => void
+  onChangeFolder: () => Promise<boolean>
 }
 
-export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
+export function BackupWizard({
+  console,
+  runtime,
+  backupPath,
+  onClose,
+  onChangeFolder,
+}: BackupWizardProps) {
   const [status, setStatus] = useState<BackupStatus | null>(null)
   const [picked, setPicked] = useState<number[]>([])
   const [sending, setSending] = useState(false)
+  const [rate, setRate] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(
     runtime ? null : 'Open this window through Velocity Desktop, not a browser tab.',
   )
@@ -77,6 +149,20 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
   const timerRef = useRef<number | null>(null)
   const generationRef = useRef<number | null>(null)
   const keepSession = useRef(false)
+  const samplesRef = useRef<{ at: number; bytes: number }[]>([])
+
+  function applyStatus(next: BackupStatus) {
+    setStatus(next)
+    const transferring = Boolean(next.transferring) && !next.awaitingSelection && !next.done
+    if (!transferring) {
+      samplesRef.current = []
+      setRate(null)
+      return
+    }
+    const measured = nextTransferRate(samplesRef.current, next.bytesReceived ?? next.bytesWritten ?? 0)
+    samplesRef.current = measured.samples
+    setRate(measured.rate)
+  }
 
   useEffect(() => {
     if (!runtime) {
@@ -107,7 +193,7 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
           void cancelBackup(started.generation).catch(() => undefined)
           return
         }
-        setStatus(started)
+        applyStatus(started)
         if (started.error) {
           setError(started.error)
           return
@@ -118,7 +204,7 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
               if (cancelled) {
                 return
               }
-              setStatus(next)
+              applyStatus(next)
               if (next.error) {
                 setError(next.error)
               }
@@ -162,8 +248,20 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
   const readyPrompt = Boolean(status?.awaitingReady)
   const powerDeadline = status?.powerDeadlineUnixMs ?? null
   const preparing = Boolean(status?.preparing) && !choosing
+  const transferring = Boolean(status?.transferring) && !choosing && !done
   const choices = status?.choices ?? []
   const available = choices.filter((choice) => !choice.downloaded)
+  const freeBytes = status?.freeBytes ?? null
+  const selectedBytes = selectedSize(choices, picked)
+  const allBytes = available.reduce((total, choice) => total + choice.size, 0)
+  const selectedWarning = choosing ? spaceWarning(backupPath, selectedBytes, freeBytes) : null
+  const allWarning = choosing ? spaceWarning(backupPath, allBytes, freeBytes) : null
+  const received = status?.bytesReceived ?? status?.bytesWritten ?? 0
+  const total = status?.bytesTotal ?? null
+  const percent =
+    total && total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null
+  const etaSeconds =
+    rate && total && total > received ? (total - received) / rate : null
 
   function toggle(id: number) {
     setPicked((current) =>
@@ -180,7 +278,7 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
     setError(null)
     try {
       const next = await confirmBackupReady(generation)
-      setStatus(next)
+      applyStatus(next)
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -197,7 +295,7 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
     setError(null)
     try {
       const next = await chooseBackupSaves(generation, ids)
-      setStatus(next)
+      applyStatus(next)
       setPicked([])
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err))
@@ -214,6 +312,27 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
     return copyIds(available.map((choice) => choice.id))
   }
 
+  async function changeFolder() {
+    const generation = status?.generation
+    setSending(true)
+    setError(null)
+    try {
+      const changed = await onChangeFolder()
+      if (!changed) {
+        return
+      }
+      if (generation !== undefined) {
+        await cancelBackup(generation).catch(() => undefined)
+      }
+      keepSession.current = true
+      onClose()
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSending(false)
+    }
+  }
+
   async function finish() {
     const generation = status?.generation
     if (generation === undefined) {
@@ -224,7 +343,7 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
     setError(null)
     try {
       const next = await finishBackup(generation)
-      setStatus(next)
+      applyStatus(next)
       keepSession.current = true
       onClose()
     } catch (err: unknown) {
@@ -233,94 +352,146 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
     }
   }
 
+  const transferBits = [
+    total && total > 0 ? `${formatSize(received)} of ${formatSize(total)}` : `${formatSize(received)} received`,
+    percent !== null ? `${percent}%` : null,
+    rate ? formatRate(rate) : null,
+    etaSeconds !== null ? formatEta(etaSeconds) : null,
+  ].filter((item): item is string => Boolean(item))
+
   return (
     <div className="modal-backdrop" role="presentation" onClick={onClose}>
       <section
-        className="modal"
+        className="modal modal-download"
         role="dialog"
         aria-modal="true"
         aria-labelledby="backup-wizard-title"
         onClick={(event) => event.stopPropagation()}
       >
-        <p className="modal-step">Download</p>
-        <h2 id="backup-wizard-title">Download saves</h2>
-        {readyPrompt || powerDeadline || preparing ? null : (
-          <p className="muted">
-            Leave {console.name} on the home screen. Do not open Data Transfer on the
-            PS5. Desktop lists the saves, then copies the ones you choose.
-          </p>
-        )}
-        {readyPrompt ? (
-          <div className="power-wait" aria-live="polite">
-            <p>Stand at the PS5 and leave it on the home screen.</p>
-            <p>When you are there, choose I'm ready. You will press the power button until it beeps, then let go.</p>
-          </div>
-        ) : preparing ? (
-          <p className="prepare-line" aria-live="polite">
-            Preparing to transfer
-            <span className="prepare-dots" aria-hidden="true">
-              <span>.</span>
-              <span>.</span>
-              <span>.</span>
-            </span>
-          </p>
-        ) : powerDeadline ? (
-          <PowerCountdown deadlineMs={powerDeadline} windowMs={status?.powerWindowMs ?? 0} />
-        ) : (
-        <div className="pair-wait" aria-live="polite">
-          <p className="pair-wait-status">{status?.phase ?? 'Starting download…'}</p>
-          <ul className="pair-wait-list">
-            <li className={active || done ? 'is-done' : 'is-waiting'}>
-              <span>{active || done ? 'Started' : 'Waiting'}</span>
-              Backup job
-            </li>
-            <li
-              className={
-                (status?.totalEntries ?? 0) > 0 || done ? 'is-done' : 'is-waiting'
-              }
-            >
-              <span>
-                {(status?.totalEntries ?? 0) > 0
-                  ? `${status?.completedEntries ?? 0}/${status?.totalEntries ?? 0}`
-                  : 'Waiting'}
-              </span>
-              Saves
-            </li>
-            <li className={done && !status?.error ? 'is-done' : 'is-waiting'}>
-              <span>{done && !status?.error ? 'Done' : 'Open'}</span>
-              Result
-            </li>
-          </ul>
-          {status?.outputDir ? (
-            <p className="path">
-              <PathLink path={status.outputDir} />
+        <div className="modal-download-head">
+          <p className="modal-step">Download</p>
+          <h2 id="backup-wizard-title">Download saves</h2>
+          {readyPrompt || powerDeadline || preparing ? null : (
+            <p className="muted">
+              Leave {console.name} on the home screen. Do not open Data Transfer on the
+              PS5. Desktop lists the saves, then copies the ones you choose.
             </p>
-          ) : null}
+          )}
         </div>
-        )}
-        {choosing && choices.length > 0 ? (
-          <div className="save-picker">
-            <ul className="save-list">
-              {choices.map((choice) => (
-                <li key={choice.id} className="save-list-item">
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={picked.includes(choice.id)}
-                      disabled={choice.downloaded || sending}
-                      onChange={() => toggle(choice.id)}
-                    />
-                    <span className="save-list-name">{choice.title}</span>
-                  </label>
-                  <span className="save-list-meta">
-                    {choice.downloaded ? 'Copied' : choice.owner} · {formatSize(choice.size)}
-                  </span>
+        <div className="modal-scroll">
+          {readyPrompt ? (
+            <div className="power-wait" aria-live="polite">
+              <p>Stand at the PS5 and leave it on the home screen.</p>
+              <p>When you are there, choose I'm ready. You will press the power button until it beeps, then let go.</p>
+            </div>
+          ) : preparing ? (
+            <p className="prepare-line" aria-live="polite">
+              Preparing to transfer
+              <span className="prepare-dots" aria-hidden="true">
+                <span>.</span>
+                <span>.</span>
+                <span>.</span>
+              </span>
+            </p>
+          ) : powerDeadline ? (
+            <PowerCountdown deadlineMs={powerDeadline} windowMs={status?.powerWindowMs ?? 0} />
+          ) : (
+            <div className="pair-wait" aria-live="polite">
+              <p className="pair-wait-status">{status?.phase ?? 'Starting download…'}</p>
+              <ul className="pair-wait-list">
+                <li className={active || done ? 'is-done' : 'is-waiting'}>
+                  <span>{active || done ? 'Started' : 'Waiting'}</span>
+                  Backup job
                 </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-        {error ? <p className="error">{error}</p> : null}
+                <li
+                  className={
+                    (status?.totalEntries ?? 0) > 0 || done ? 'is-done' : 'is-waiting'
+                  }
+                >
+                  <span>
+                    {(status?.totalEntries ?? 0) > 0
+                      ? `${status?.completedEntries ?? 0}/${status?.totalEntries ?? 0}`
+                      : 'Waiting'}
+                  </span>
+                  Saves
+                </li>
+                <li className={done && !status?.error ? 'is-done' : 'is-waiting'}>
+                  <span>{done && !status?.error ? 'Done' : 'Open'}</span>
+                  Result
+                </li>
+              </ul>
+              {status?.outputDir ? (
+                <p className="path">
+                  <PathLink path={status.outputDir} />
+                </p>
+              ) : null}
+            </div>
+          )}
+          {transferring ? (
+            <div className="transfer-wait" aria-live="polite">
+              <div className="transfer-wait-head">
+                <span className="loading-mark" aria-hidden="true" />
+                <p>
+                  {status?.currentFile
+                    ? `Still downloading ${status.currentFile}`
+                    : 'Still downloading'}
+                </p>
+              </div>
+              <div
+                className={total && total > 0 ? 'transfer-bar' : 'transfer-bar is-indeterminate'}
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={percent ?? undefined}
+                aria-label="Download progress"
+              >
+                <div
+                  className="transfer-bar-value"
+                  style={percent !== null ? { width: `${percent}%` } : undefined}
+                />
+              </div>
+              <p className="transfer-meta">{transferBits.join(' · ')}</p>
+            </div>
+          ) : null}
+          {choosing ? (
+            <div className="download-space">
+              <p className="path">
+                {backupPath ? <PathLink path={backupPath} /> : 'No backup folder chosen yet.'}
+              </p>
+              <p className="muted">
+                {freeBytes !== null ? `${formatSize(freeBytes)} free on this drive.` : 'Checking free space…'}
+                {allBytes > 0 ? ` Remaining saves need ${formatSize(allBytes + DOWNLOAD_HEADROOM)}.` : ''}
+                {picked.length > 0 ? ` Selected saves need ${formatSize(selectedBytes + DOWNLOAD_HEADROOM)}.` : ''}
+              </p>
+              {selectedWarning || allWarning ? (
+                <p className="error">
+                  {selectedWarning ?? allWarning}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+          {choosing && choices.length > 0 ? (
+            <div className="save-picker">
+              <ul className="save-list">
+                {choices.map((choice) => (
+                  <li key={choice.id} className="save-list-item">
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={picked.includes(choice.id)}
+                        disabled={choice.downloaded || sending}
+                        onChange={() => toggle(choice.id)}
+                      />
+                      <span className="save-list-name">{choiceLabel(choice)}</span>
+                    </label>
+                    <span className="save-list-meta">{choiceMeta(choice)}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {error ? <p className="error">{error}</p> : null}
+        </div>
         <div className="modal-actions">
           {readyPrompt ? (
             <>
@@ -352,7 +523,15 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
               <button
                 className="btn"
                 type="button"
-                disabled={sending || available.length === 0}
+                disabled={sending}
+                onClick={() => void changeFolder()}
+              >
+                Change folder
+              </button>
+              <button
+                className="btn"
+                type="button"
+                disabled={sending || available.length === 0 || Boolean(allWarning)}
                 onClick={() => void copyAll()}
               >
                 Download all
@@ -360,7 +539,7 @@ export function BackupWizard({ console, runtime, onClose }: BackupWizardProps) {
               <button
                 className="btn"
                 type="button"
-                disabled={sending || picked.length === 0}
+                disabled={sending || picked.length === 0 || Boolean(selectedWarning)}
                 onClick={() => void copySelected()}
               >
                 Download selected

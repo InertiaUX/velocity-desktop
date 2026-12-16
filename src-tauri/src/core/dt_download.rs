@@ -15,11 +15,15 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::db;
 use super::dt_session::{
     COMMAND_PORT, DATA_PORT, DtChannel, firmware_body_value, protocol_version_for_firmware,
 };
+use super::library;
 use super::pairing_dt::{KeySource, POWER_BODY_SIZE, PREFIX_SIZE};
+use super::paths;
 use super::playstation;
+use super::sfo;
 
 pub const CMD_POWER: u8 = 0x91;
 pub const CMD_PREPARE: u8 = 0xa0;
@@ -305,9 +309,19 @@ fn sha256_hex(bytes: &[u8]) -> String {
 pub struct SaveChoice {
     pub id: u32,
     pub title: String,
+    pub title_id: Option<String>,
+    pub title_name: Option<String>,
     pub owner: String,
     pub size: u64,
     pub downloaded: bool,
+}
+
+/// Live copy progress for the save that is arriving now.
+#[derive(Debug, Clone)]
+pub struct TransferProgress {
+    pub file_name: String,
+    pub bytes_received: u64,
+    pub bytes_total: Option<u64>,
 }
 
 /// What the user wants to do with the open download session.
@@ -322,6 +336,7 @@ pub enum DownloadPick {
 pub trait DownloadProgress: Send {
     fn phase(&mut self, message: &str);
     fn entry(&mut self, entry_id: u32, index: usize, total: usize);
+    fn transfer(&mut self, _update: &TransferProgress) {}
     fn approved(&mut self, _hardware_id: u32, _variant: u32) {}
     /// Block until the user is standing at the console.
     fn confirm_ready(&mut self) -> Result<(), String> {
@@ -346,6 +361,7 @@ pub fn download_all(
     key_source: &dyn KeySource,
     stop: &AtomicBool,
     progress: &mut dyn DownloadProgress,
+    db_path: Option<&Path>,
 ) -> Result<RootManifest, String> {
     fs::create_dir_all(output_dir).map_err(|err| err.to_string())?;
     let prefix = prefix_from_hex(&target.approval_prefix_hex)?;
@@ -435,6 +451,7 @@ pub fn download_all(
     download_metadata(&mut data, output_dir, stop, progress)?;
 
     let mut choices = list_save_choices(&output_dir.join("metadata.db"))?;
+    fill_choice_names(&mut choices, db_path);
     let copied = copy_chosen_saves(&mut data, output_dir, stop, progress, &mut choices);
     let disconnect = disconnect_command(&mut command);
     let (entries, cancelled) = match copied {
@@ -534,6 +551,12 @@ fn copy_chosen_saves(
         if ids.is_empty() {
             continue;
         }
+        let needed = ids
+            .iter()
+            .filter_map(|entry_id| choices.iter().find(|choice| choice.id == *entry_id))
+            .map(|choice| choice.size)
+            .sum::<u64>();
+        paths::require_download_space(output_dir, needed).map_err(|err| err.to_string())?;
         let total = ids.len();
         for (index, entry_id) in ids.iter().copied().enumerate() {
             if stop.load(Ordering::SeqCst) {
@@ -543,13 +566,22 @@ fn copy_chosen_saves(
                 });
             }
             progress.entry(entry_id, index + 1, total);
-            let title = choices
-                .iter()
-                .find(|choice| choice.id == entry_id)
-                .map(|choice| choice.title.as_str())
+            let choice = choices.iter().find(|choice| choice.id == entry_id);
+            if let Some(choice) = choice {
+                paths::require_download_space(output_dir, choice.size).map_err(|err| err.to_string())?;
+            }
+            let title = choice
+                .and_then(|choice| choice.title_name.as_deref())
+                .or_else(|| choice.map(|choice| choice.title.as_str()))
                 .unwrap_or("save");
+            let entry_total = choice.map(|choice| choice.size).filter(|size| *size > 0);
             progress.phase(&format!("Downloading {title} ({}/{})", index + 1, total));
-            let manifest = download_entry(data, entry_id, output_dir, stop)?;
+            progress.transfer(&TransferProgress {
+                file_name: title.to_string(),
+                bytes_received: 0,
+                bytes_total: entry_total,
+            });
+            let manifest = download_entry(data, entry_id, output_dir, stop, progress, entry_total)?;
             if let Some(choice) = choices.iter_mut().find(|choice| choice.id == entry_id) {
                 choice.downloaded = true;
             }
@@ -625,6 +657,8 @@ fn download_entry(
     entry_id: u32,
     output_dir: &Path,
     stop: &AtomicBool,
+    progress: &mut dyn DownloadProgress,
+    entry_total: Option<u64>,
 ) -> Result<EntryManifest, String> {
     let mut body = [0u8; 8];
     body[..4].copy_from_slice(&2u32.to_le_bytes());
@@ -660,6 +694,12 @@ fn download_entry(
         }
         let mut remaining = header.size;
         let mut file_bytes = Vec::with_capacity(header.size as usize);
+        let file_name = Path::new(&header.path)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("payload.bin")
+            .to_string();
         while remaining > 0 {
             if stop.load(Ordering::SeqCst) {
                 return Err("Backup cancelled.".into());
@@ -670,13 +710,14 @@ fn download_entry(
             }
             remaining -= chunk.len() as u64;
             file_bytes.extend_from_slice(&chunk);
+            progress.transfer(&TransferProgress {
+                file_name: file_name.clone(),
+                bytes_received: files.iter().map(|file: &FileManifest| file.size).sum::<u64>()
+                    + file_bytes.len() as u64,
+                bytes_total: entry_total,
+            });
         }
-        let name = Path::new(&header.path)
-            .file_name()
-            .and_then(|value| value.to_str())
-            .filter(|value| !value.is_empty())
-            .unwrap_or("payload.bin");
-        let path = entry_dir.join(name);
+        let path = entry_dir.join(&file_name);
         fs::write(&path, &file_bytes).map_err(|err| err.to_string())?;
         files.push(FileManifest {
             path: header.path,
@@ -705,45 +746,196 @@ pub fn list_save_entry_ids(metadata_db: &Path) -> Result<Vec<u32>, String> {
         .collect())
 }
 
-/// Saves from the console catalogue. Titles are the folder names the console sent.
+/// Saves from the console catalogue. Folder names are the title IDs the console sent.
 pub fn list_save_choices(metadata_db: &Path) -> Result<Vec<SaveChoice>, String> {
     let conn = Connection::open(metadata_db).map_err(|err| err.to_string())?;
     let users = load_user_names(&conn);
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, path, actual_size FROM dir_entry_info_tbl WHERE target_type = 3 ORDER BY id",
-        )
-        .map_err(|err| err.to_string())?;
+    let app_names = load_app_names(&conn);
+    let has_title_id = column_exists(&conn, "dir_entry_info_tbl", "title_id");
+    let has_transfer = column_exists(&conn, "dir_entry_info_tbl", "transfer_size");
+    let has_required = column_exists(&conn, "dir_entry_info_tbl", "required_size");
+    let mut columns = String::from("id, path, actual_size");
+    if has_title_id {
+        columns.push_str(", title_id");
+    }
+    if has_transfer {
+        columns.push_str(", transfer_size");
+    }
+    if has_required {
+        columns.push_str(", required_size");
+    }
+    let sql = format!(
+        "SELECT {columns} FROM dir_entry_info_tbl WHERE target_type = 3 ORDER BY id"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|err| err.to_string())?;
     let rows = stmt
         .query_map([], |row| {
+            let mut index = 3;
+            let title_id = if has_title_id {
+                let value = row.get::<_, Option<String>>(index).unwrap_or(None);
+                index += 1;
+                value
+            } else {
+                None
+            };
+            let transfer = if has_transfer {
+                let value = row.get::<_, i64>(index).unwrap_or(0);
+                index += 1;
+                value
+            } else {
+                0
+            };
+            let required = if has_required {
+                row.get::<_, i64>(index).unwrap_or(0)
+            } else {
+                0
+            };
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2).unwrap_or(0),
+                title_id,
+                transfer,
+                required,
             ))
         })
         .map_err(|err| err.to_string())?;
     let mut choices = Vec::new();
     for row in rows {
-        let (id, path, size) = row.map_err(|err| err.to_string())?;
+        let (id, path, size, stored_id, transfer, required) = row.map_err(|err| err.to_string())?;
         if id < 0 || id > u32::MAX as i64 {
             continue;
         }
+        let title = entry_title(&path);
+        let title_id = title_id_from(&title, stored_id.as_deref());
+        let title_name = title_id
+            .as_deref()
+            .and_then(|id| app_names.get(&id.to_ascii_uppercase()))
+            .cloned();
         choices.push(SaveChoice {
             id: id as u32,
-            title: entry_title(&path),
+            title,
+            title_id,
+            title_name,
             owner: owner_label(&path, &users),
-            size: u64::try_from(size).unwrap_or(0),
+            size: catalogue_size(size, transfer, required),
             downloaded: false,
         });
     }
+    sort_choices(&mut choices);
+    Ok(choices)
+}
+
+fn fill_choice_names(choices: &mut [SaveChoice], db_path: Option<&Path>) {
+    let Some(db_path) = db_path else {
+        return;
+    };
+    let Ok(conn) = db::open(db_path) else {
+        return;
+    };
+    let Ok(saves) = library::list(&conn) else {
+        return;
+    };
+    let mut names = HashMap::new();
+    for save in saves {
+        let Some(title_id) = save.title_id.filter(|value| sfo::looks_like_title_id(value)) else {
+            continue;
+        };
+        if !library::is_readable_name(&save.title_name)
+            || save.title_name.eq_ignore_ascii_case(&title_id)
+            || sfo::looks_like_title_id(&save.title_name)
+        {
+            continue;
+        }
+        names.entry(title_id.to_ascii_uppercase()).or_insert(save.title_name);
+    }
+    for choice in choices.iter_mut() {
+        if choice.title_name.is_some() {
+            continue;
+        }
+        let Some(title_id) = choice.title_id.as_deref() else {
+            continue;
+        };
+        if let Some(name) = names.get(&title_id.to_ascii_uppercase()) {
+            choice.title_name = Some(name.clone());
+        }
+    }
+    sort_choices(choices);
+}
+
+fn sort_choices(choices: &mut [SaveChoice]) {
     choices.sort_by(|left, right| {
-        left.title
-            .to_lowercase()
-            .cmp(&right.title.to_lowercase())
+        let left_name = left
+            .title_name
+            .as_deref()
+            .unwrap_or(left.title.as_str())
+            .to_lowercase();
+        let right_name = right
+            .title_name
+            .as_deref()
+            .unwrap_or(right.title.as_str())
+            .to_lowercase();
+        left_name
+            .cmp(&right_name)
+            .then(left.title.to_lowercase().cmp(&right.title.to_lowercase()))
             .then(left.id.cmp(&right.id))
     });
-    Ok(choices)
+}
+
+fn catalogue_size(actual: i64, transfer: i64, required: i64) -> u64 {
+    [actual, transfer, required]
+        .into_iter()
+        .filter_map(|value| u64::try_from(value).ok())
+        .max()
+        .unwrap_or(0)
+}
+
+fn title_id_from(folder: &str, stored: Option<&str>) -> Option<String> {
+    if sfo::looks_like_title_id(folder) {
+        return Some(folder.to_string());
+    }
+    stored
+        .map(str::trim)
+        .filter(|value| sfo::looks_like_title_id(value))
+        .map(str::to_string)
+}
+
+fn load_app_names(conn: &Connection) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let mut stmt = match conn.prepare("SELECT title_id, title_name FROM app_info_tbl") {
+        Ok(stmt) => stmt,
+        Err(_) => return names,
+    };
+    let rows = match stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return names,
+    };
+    for row in rows.flatten() {
+        let title_id = row.0.trim();
+        let title_name = row.1.trim();
+        if !sfo::looks_like_title_id(title_id)
+            || !library::is_readable_name(title_name)
+            || title_name.eq_ignore_ascii_case(title_id)
+        {
+            continue;
+        }
+        names.insert(title_id.to_ascii_uppercase(), title_name.to_string());
+    }
+    names
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    let mut stmt = match conn.prepare(&format!("PRAGMA table_info({table})")) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let rows = match stmt.query_map([], |row| row.get::<_, String>(1)) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    rows.flatten().any(|name| name.eq_ignore_ascii_case(column))
 }
 
 fn load_user_names(conn: &Connection) -> HashMap<u64, String> {
@@ -884,10 +1076,16 @@ mod tests {
         }
     }
 
-    struct Sink;
-    impl DownloadProgress for Sink {
+    struct Recorder {
+        transfers: Vec<TransferProgress>,
+    }
+
+    impl DownloadProgress for Recorder {
         fn phase(&mut self, _message: &str) {}
         fn entry(&mut self, _entry_id: u32, _index: usize, _total: usize) {}
+        fn transfer(&mut self, update: &TransferProgress) {
+            self.transfers.push(update.clone());
+        }
     }
 
     fn keys() -> SessionKeys {
@@ -980,18 +1178,27 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE user_info_tbl (user_id INTEGER, user_name TEXT, login_id TEXT, online_id TEXT);
              INSERT INTO user_info_tbl VALUES (287454020, 'Player', 'login', 'online');
-             CREATE TABLE dir_entry_info_tbl (id INTEGER, path TEXT, actual_size INTEGER, target_type INTEGER);
-             INSERT INTO dir_entry_info_tbl VALUES (7, '/user/home/11223344/savedata_prospero/PPSA12345/', 4096, 3);
-             INSERT INTO dir_entry_info_tbl VALUES (8, '/user/app/package/', 10, 1);",
+             CREATE TABLE dir_entry_info_tbl (id INTEGER, path TEXT, actual_size INTEGER, target_type INTEGER, title_id TEXT, transfer_size INTEGER, required_size INTEGER);
+             INSERT INTO dir_entry_info_tbl VALUES (7, '/user/home/11223344/savedata_prospero/PPSA12345/', 4096, 3, '', 4096, 8192);
+             INSERT INTO dir_entry_info_tbl VALUES (9, '/user/home/11223344/savedata_prospero/CUSA00000/', 1024, 3, '', 1024, 1024);
+             INSERT INTO dir_entry_info_tbl VALUES (8, '/user/app/package/', 10, 1, '', 10, 10);
+             CREATE TABLE app_info_tbl (title_id TEXT, title_name TEXT);
+             INSERT INTO app_info_tbl VALUES ('PPSA12345', 'Example Game');",
         )
         .unwrap();
         let choices = list_save_choices(&db).unwrap();
-        assert_eq!(choices.len(), 1);
-        assert_eq!(choices[0].id, 7);
-        assert_eq!(choices[0].title, "PPSA12345");
-        assert_eq!(choices[0].owner, "Player");
-        assert_eq!(choices[0].size, 4096);
-        assert!(!choices[0].downloaded);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].id, 9);
+        assert_eq!(choices[0].title, "CUSA00000");
+        assert_eq!(choices[0].title_id.as_deref(), Some("CUSA00000"));
+        assert!(choices[0].title_name.is_none());
+        assert_eq!(choices[1].id, 7);
+        assert_eq!(choices[1].title, "PPSA12345");
+        assert_eq!(choices[1].title_id.as_deref(), Some("PPSA12345"));
+        assert_eq!(choices[1].title_name.as_deref(), Some("Example Game"));
+        assert_eq!(choices[1].owner, "Player");
+        assert_eq!(choices[1].size, 8192);
+        assert!(!choices[1].downloaded);
         let picked = fresh_ids(&choices, &[7, 7, 99]);
         assert_eq!(picked, vec![7]);
         let _ = fs::remove_dir_all(&dir);
@@ -1150,7 +1357,9 @@ mod tests {
         let _ = fs::remove_dir_all(&out);
         fs::create_dir_all(&out).unwrap();
 
-        let mut progress = Sink;
+        let mut progress = Recorder {
+            transfers: Vec::new(),
+        };
         let source = FixedKeys(client_keys);
         let version = 0x130;
         let mut command_ch = DtChannel::connect(
@@ -1179,9 +1388,19 @@ mod tests {
         download_metadata(&mut data_ch, &out, &stop, &mut progress).unwrap();
         let ids = list_save_entry_ids(&out.join("metadata.db")).unwrap();
         assert_eq!(ids, vec![42]);
-        let entry = download_entry(&mut data_ch, 42, &out, &stop).unwrap();
+        let entry = download_entry(&mut data_ch, 42, &out, &stop, &mut progress, Some(4)).unwrap();
         assert_eq!(entry.files.len(), 1);
         assert_eq!(entry.files[0].size, 4);
+        assert!(!progress.transfers.is_empty());
+        assert_eq!(progress.transfers.last().map(|item| item.bytes_received), Some(4));
+        assert_eq!(
+            progress.transfers.last().and_then(|item| item.bytes_total),
+            Some(4)
+        );
+        assert_eq!(
+            progress.transfers.last().map(|item| item.file_name.as_str()),
+            Some("file.bin")
+        );
         let bye = command_ch
             .request(CMD_DISCONNECT, &0u64.to_le_bytes(), &stop)
             .unwrap();

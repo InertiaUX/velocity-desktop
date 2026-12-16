@@ -4,7 +4,7 @@
 //! which saves to copy, and can copy another batch before finishing.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -17,10 +17,10 @@ use serde::Serialize;
 use super::consoles;
 use super::db;
 use super::dt_download::{
-    self, DownloadPick, DownloadProgress, DownloadTarget, SaveChoice, backup_stamp,
+    self, DownloadPick, DownloadProgress, DownloadTarget, SaveChoice, TransferProgress, backup_stamp,
 };
 use super::pairing;
-use super::paths::path_to_string;
+use super::paths::{self, path_to_string};
 use super::settings;
 use crate::error::CoreError;
 
@@ -35,6 +35,11 @@ pub struct BackupStatus {
     pub completed_entries: u32,
     pub total_entries: u32,
     pub bytes_written: u64,
+    /// True while a chosen save is still arriving.
+    pub transferring: bool,
+    pub current_file: Option<String>,
+    pub bytes_received: u64,
+    pub bytes_total: Option<u64>,
     pub output_dir: Option<String>,
     pub error: Option<String>,
     pub done: bool,
@@ -50,6 +55,8 @@ pub struct BackupStatus {
     pub power_window_ms: u64,
     /// True while the console is building the save list.
     pub preparing: bool,
+    /// Free space on the drive that holds the backup folder.
+    pub free_bytes: Option<u64>,
 }
 
 impl Default for BackupStatus {
@@ -63,6 +70,10 @@ impl Default for BackupStatus {
             completed_entries: 0,
             total_entries: 0,
             bytes_written: 0,
+            transferring: false,
+            current_file: None,
+            bytes_received: 0,
+            bytes_total: None,
             output_dir: None,
             error: None,
             done: false,
@@ -73,6 +84,7 @@ impl Default for BackupStatus {
             power_deadline_unix_ms: None,
             power_window_ms: 0,
             preparing: false,
+            free_bytes: None,
         }
     }
 }
@@ -121,6 +133,12 @@ impl BackupRuntime {
             )
         })?;
         let root = backup_root(conn)?;
+        let free = paths::available_bytes(&root)?;
+        if free == 0 {
+            return Err(CoreError::InvalidPath(
+                "The backup folder has no free space. Free up space on that drive, or choose a different backup folder that has enough room.".into(),
+            ));
+        }
         let stamp = backup_stamp();
         let output = root.join(&console.id).join(&stamp);
         fs::create_dir_all(&output).map_err(CoreError::Io)?;
@@ -152,6 +170,10 @@ impl BackupRuntime {
                 completed_entries: 0,
                 total_entries: 0,
                 bytes_written: 0,
+                transferring: false,
+                current_file: None,
+                bytes_received: 0,
+                bytes_total: None,
                 output_dir: Some(path_to_string(&output)),
                 error: None,
                 done: false,
@@ -162,6 +184,7 @@ impl BackupRuntime {
                 power_deadline_unix_ms: None,
                 power_window_ms: 0,
                 preparing: false,
+                free_bytes: Some(free),
             }),
             thread: Mutex::new(None),
             pick_tx,
@@ -181,6 +204,7 @@ impl BackupRuntime {
         };
         let console_id_owned = console.id.clone();
         let handle = thread::spawn(move || {
+            let names_db = db_path.clone();
             let mut progress = SessionProgress {
                 session: Arc::clone(&worker),
                 db_path,
@@ -193,6 +217,7 @@ impl BackupRuntime {
                 key_source.as_ref(),
                 &worker.stop,
                 &mut progress,
+                names_db.as_deref(),
             );
             match result {
                 Ok(manifest) => {
@@ -213,6 +238,8 @@ impl BackupRuntime {
                         status.total_entries = count as u32;
                         status.completed_entries = status.total_entries;
                         status.bytes_written = bytes;
+                        status.transferring = false;
+                        status.current_file = None;
                         if count == 0 {
                             status.output_dir = None;
                             status.phase = "Download closed. No saves were copied.".into();
@@ -225,6 +252,7 @@ impl BackupRuntime {
                     set_status(&worker, |status| {
                         status.active = false;
                         status.done = true;
+                        status.transferring = false;
                         status.awaiting_selection = false;
                         status.awaiting_ready = false;
                         status.power_deadline_unix_ms = None;
@@ -260,6 +288,31 @@ impl BackupRuntime {
             return Err(CoreError::InvalidConsole(
                 "Select at least one save.".into(),
             ));
+        }
+        {
+            let guard = self.session.lock().map_err(|_| CoreError::Lock)?;
+            let session = guard.as_ref().ok_or_else(|| {
+                CoreError::InvalidConsole("That download is no longer running.".into())
+            })?;
+            if session.generation != generation {
+                return Err(CoreError::InvalidConsole(
+                    "That download is no longer running.".into(),
+                ));
+            }
+            let status = session.status.lock().map_err(|_| CoreError::Lock)?;
+            if let Some(output) = status.output_dir.as_deref() {
+                let needed = entry_ids
+                    .iter()
+                    .filter_map(|entry_id| {
+                        status
+                            .choices
+                            .iter()
+                            .find(|choice| choice.id == *entry_id && !choice.downloaded)
+                    })
+                    .map(|choice| choice.size)
+                    .sum::<u64>();
+                paths::require_download_space(Path::new(output), needed)?;
+            }
         }
         self.submit_pick(generation, DownloadPick::Entries(entry_ids))
     }
@@ -328,14 +381,18 @@ impl BackupRuntime {
 
     pub fn status(&self) -> Result<BackupStatus, CoreError> {
         let guard = self.session.lock().map_err(|_| CoreError::Lock)?;
-        Ok(match guard.as_ref() {
+        let mut status = match guard.as_ref() {
             Some(session) => session
                 .status
                 .lock()
                 .map(|status| status.clone())
                 .map_err(|_| CoreError::Lock)?,
             None => BackupStatus::default(),
-        })
+        };
+        if let Some(path) = status.output_dir.as_deref() {
+            status.free_bytes = paths::available_bytes(Path::new(path)).ok();
+        }
+        Ok(status)
     }
 
     pub fn cancel(&self, generation: Option<u64>) -> Result<BackupStatus, CoreError> {
@@ -394,9 +451,20 @@ impl DownloadProgress for SessionProgress {
     fn entry(&mut self, entry_id: u32, index: usize, total: usize) {
         set_status(&self.session, |status| {
             status.awaiting_selection = false;
+            status.transferring = true;
             status.current_entry_id = Some(entry_id);
             status.completed_entries = index.saturating_sub(1) as u32;
             status.total_entries = total as u32;
+        });
+    }
+
+    fn transfer(&mut self, update: &TransferProgress) {
+        set_status(&self.session, |status| {
+            status.transferring = true;
+            status.current_file = Some(update.file_name.clone());
+            status.bytes_received = update.bytes_received;
+            status.bytes_total = update.bytes_total;
+            status.bytes_written = update.bytes_received;
         });
     }
 
@@ -467,6 +535,8 @@ impl DownloadProgress for SessionProgress {
         set_status(&self.session, |status| {
             status.preparing = false;
             status.awaiting_selection = true;
+            status.transferring = false;
+            status.current_file = None;
             status.choices = choices.to_vec();
             status.phase = if choices.is_empty() {
                 "This console has no saves to copy. Finish to close the session.".into()
@@ -568,6 +638,24 @@ pub struct BackupRun {
 mod tests {
     use super::*;
     use crate::core::db;
+
+    #[test]
+    fn backup_folder_reports_free_space() {
+        let dir = std::env::temp_dir().join(format!("velocity-backup-space-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let free = paths::available_bytes(&dir).unwrap();
+        assert!(free > 0);
+        let missing = dir.join("later").join("run");
+        assert!(paths::available_bytes(&missing).unwrap() > 0);
+        let message = paths::download_space_message(&dir, 5_000_000_000, 1_000_000_000);
+        assert!(message.contains("Free up space"));
+        assert!(message.contains("different backup folder"));
+        let err = paths::require_download_space(&dir, u64::MAX).unwrap_err();
+        assert!(format!("{err}").contains("Free up space"));
+        assert!(format!("{err}").contains("different backup folder"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn refuses_unpaired_console() {

@@ -1,8 +1,9 @@
 //! Run one save job at a time.
 //!
 //! A Velocity manager on the local network runs the job when it is answering.
-//! Otherwise Desktop uploads the save to the Velocity API and waits. The API
-//! hands back a one-time read token. No submit token is stored.
+//! A save listed from that manager stays on the manager. A library file can
+//! still go to the Velocity API when no manager answers. The API hands back a
+//! one-time read token. No submit token is stored.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -292,6 +293,90 @@ fn finish(db_path: &Path, id: i64, outcome: Result<FinishedJob, String>, stop: &
     }
 }
 
+pub(crate) fn resign_steps(encrypted: bool) -> &'static [&'static str] {
+    if encrypted {
+        &["resign"]
+    } else {
+        &["encrypt", "resign", "decrypt"]
+    }
+}
+
+fn run_resign(
+    request: &SaveJobRequest,
+    db_path: &Path,
+    id: i64,
+    stop: &AtomicBool,
+) -> Result<FinishedJob, String> {
+    let conn = db::open(db_path).map_err(|err| err.to_string())?;
+    let api_url = settings::pairing_api_url(&conn).map_err(|err| err.to_string())?;
+    let library = settings::load(&conn)
+        .map_err(|err| err.to_string())?
+        .library_path;
+    drop(conn);
+    let source = library_save_path(request, &library)?;
+    let encrypted = sealed_image(&source);
+    if !encrypted && param_sfo_path(&source).is_none() {
+        return Err("Re-sign needs a decrypted save folder or an encrypted save.".into());
+    }
+    let steps = resign_steps(encrypted);
+    let mut current: Option<PathBuf> = None;
+    for (index, step) in steps.iter().enumerate() {
+        if stop.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        let mut job = request.clone();
+        job.operation = (*step).to_string();
+        if *step != "resign" {
+            job.account_id = None;
+        }
+        let done = if *step == "encrypt" {
+            note(db_path, id, "api", "Encrypting the save before re-sign.");
+            submit_api(&job, &library, &api_url, db_path, id, stop, "Encrypt")?
+        } else {
+            let file = if let Some(path) = current.as_ref() {
+                path.clone()
+            } else {
+                source.clone()
+            };
+            let phase = if *step == "decrypt" {
+                "Decrypting the re-signed save."
+            } else {
+                "Re-signing the encrypted save."
+            };
+            note(db_path, id, "api", phase);
+            run_api_job(&api_url, &file, &job, db_path, id, stop, operation_label(step).unwrap_or("Re-sign"))?
+        };
+        let path = done
+            .output_path
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("{} finished, but the result did not come back.", operation_label(step).unwrap_or("Re-sign")))?;
+        if index + 1 == steps.len() {
+            return Ok(FinishedJob {
+                summary: "Re-sign finished.".into(),
+                output_path: Some(path),
+            });
+        }
+        let kept = if *step == "encrypt" {
+            "encrypted-before-resign.bin"
+        } else {
+            "resigned.bin"
+        };
+        current = Some(keep_result(db_path, id, &path, kept)?);
+    }
+    Err("Re-sign did not finish.".into())
+}
+
+fn keep_result(db_path: &Path, id: i64, source: &str, name: &str) -> Result<PathBuf, String> {
+    let parent = db_path
+        .parent()
+        .ok_or_else(|| "The finished file could not be kept.".to_string())?;
+    let dir = parent.join("job-results").join(id.to_string());
+    fs::create_dir_all(&dir).map_err(|_| "The finished file could not be kept.".to_string())?;
+    let dest = dir.join(name);
+    fs::copy(source, &dest).map_err(|_| "The finished file could not be kept.".to_string())?;
+    Ok(dest)
+}
+
 fn rewrite_open_save(request: &SaveJobRequest, db_path: &Path) -> Result<FinishedJob, String> {
     let conn = db::open(db_path).map_err(|err| err.to_string())?;
     let library = settings::load(&conn)
@@ -399,9 +484,12 @@ fn execute(
     if stop.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
-    if request.operation == "resign" || request.operation == "reregion" {
+    if request.operation == "reregion" && !request.save_id.starts_with("manager:") {
         note(db_path, id, "local", "Updating the open save.");
         return rewrite_open_save(request, db_path);
+    }
+    if request.operation == "resign" && !request.save_id.starts_with("manager:") {
+        return run_resign(request, db_path, id, stop);
     }
     let conn = db::open(db_path).map_err(|err| err.to_string())?;
     let api_url = settings::pairing_api_url(&conn).map_err(|err| err.to_string())?;
@@ -411,17 +499,8 @@ fn execute(
     let managers = manager_targets(&conn)?;
     drop(conn);
     let label = operation_label(&request.operation).unwrap_or("Job");
-    if let Some(save_id) = catalog_save_id(&request.save_id) {
-        if let Some(target) = managers.iter().find(|item| item.0 == request.source) {
-            note(db_path, id, "manager", "Running the job on your network.");
-            return match run_manager_job(target.1, target.2, &request.operation, save_id, request, stop) {
-                ManagerAttempt::Done(summary) => Ok(finished(summary)),
-                ManagerAttempt::Rejected(message) => Err(message),
-                ManagerAttempt::Unreachable(_) => {
-                    submit_api(request, &library, &api_url, db_path, id, stop, label)
-                }
-            };
-        }
+    if request.save_id.starts_with("manager:") {
+        return run_catalog_job(request, &managers, db_path, id, stop, label);
     }
     let mut unreachable = None;
     for target in managers {
@@ -434,14 +513,58 @@ fn execute(
             "manager",
             "Sending the save to the Velocity manager on your network.",
         );
-        match run_manager_upload(target.1, target.2, request, &library, stop) {
-            ManagerAttempt::Done(summary) => return Ok(finished(summary)),
+        match run_manager_upload(target.1, target.2, request, &library, db_path, id, stop) {
+            ManagerAttempt::Done(done) => return Ok(done),
             ManagerAttempt::Rejected(message) => return Err(message),
             ManagerAttempt::Unreachable(message) => unreachable = Some(message),
         }
     }
     let _ = unreachable;
     submit_api(request, &library, &api_url, db_path, id, stop, label)
+}
+
+fn run_catalog_job(
+    request: &SaveJobRequest,
+    managers: &[(String, Ipv4Addr, u16)],
+    db_path: &Path,
+    id: i64,
+    stop: &AtomicBool,
+    label: &str,
+) -> Result<FinishedJob, String> {
+    note(db_path, id, "manager", "Running the job on your network.");
+    let Some(save_id) = catalog_save_id(&request.save_id) else {
+        return Err("That console save could not be opened.".into());
+    };
+    let Some(target) = managers.iter().find(|item| item.0 == request.source) else {
+        return Err(catalog_manager_missing(&request.source));
+    };
+    match run_manager_job(
+        target.1,
+        target.2,
+        &request.operation,
+        save_id,
+        request,
+        db_path,
+        id,
+        stop,
+        label,
+    ) {
+        ManagerAttempt::Done(done) => Ok(done),
+        ManagerAttempt::Rejected(message) => Err(message),
+        ManagerAttempt::Unreachable(_) => Err(format!(
+            "The Velocity manager at {} did not answer.",
+            request.source
+        )),
+    }
+}
+
+fn catalog_manager_missing(source: &str) -> String {
+    let source = source.trim();
+    if source.is_empty() {
+        "That console save needs its Velocity manager to be answering.".into()
+    } else {
+        format!("The Velocity manager at {source} is not answering.")
+    }
 }
 
 fn submit_api(
@@ -461,13 +584,13 @@ fn submit_api(
 }
 
 enum ManagerAttempt {
-    Done(String),
+    Done(FinishedJob),
     Rejected(String),
     Unreachable(String),
 }
 
-fn manager_targets(conn: &Connection) -> Result<Vec<(String, Ipv4Addr, u16)>, String> {
-    let consoles = consoles::list(conn).map_err(|err| err.to_string())?;
+fn manager_candidates(conn: &Connection) -> Result<Vec<(String, Ipv4Addr, u16)>, String> {
+    let consoles = consoles::list_all(conn).map_err(|err| err.to_string())?;
     let mut targets = Vec::new();
     for console in consoles {
         if console.kind == "playstation" || !console.engine_running {
@@ -482,10 +605,18 @@ fn manager_targets(conn: &Connection) -> Result<Vec<(String, Ipv4Addr, u16)>, St
         if !allowed_address(ip) || console.port == 0 {
             continue;
         }
-        if probe::probe_manager(ip, console.port, Duration::from_millis(700)).is_err() {
+        targets.push((format!("{}:{}", console.address, console.port), ip, console.port));
+    }
+    Ok(targets)
+}
+
+fn manager_targets(conn: &Connection) -> Result<Vec<(String, Ipv4Addr, u16)>, String> {
+    let mut targets = Vec::new();
+    for (source, ip, port) in manager_candidates(conn)? {
+        if probe::probe_manager(ip, port, Duration::from_millis(700)).is_err() {
             continue;
         }
-        targets.push((format!("{}:{}", console.address, console.port), ip, console.port));
+        targets.push((source, ip, port));
     }
     Ok(targets)
 }
@@ -842,16 +973,22 @@ fn run_manager_job(
     operation: &str,
     save_id: &str,
     request: &SaveJobRequest,
+    db_path: &Path,
+    id: i64,
     stop: &AtomicBool,
+    label: &str,
 ) -> ManagerAttempt {
     if stop.load(Ordering::SeqCst) {
         return ManagerAttempt::Rejected("cancelled".into());
     }
     let url = format!("http://{ip}:{port}/v1/jobs");
     let body = manager_body(operation, save_id, request);
-    match post_json(&url, &body) {
+    match post_json_with_timeout(&url, &body, API_WAIT) {
         Ok(value) => match outcome(&value, operation) {
-            Ok(summary) => ManagerAttempt::Done(summary),
+            Ok(summary) => match take_manager_output(ip, port, &value, db_path, id, operation, label, summary) {
+                Ok(done) => ManagerAttempt::Done(done),
+                Err(message) => ManagerAttempt::Rejected(message),
+            },
             Err(message) => ManagerAttempt::Rejected(message),
         },
         Err(message) if message == "unreachable" => {
@@ -861,18 +998,146 @@ fn run_manager_job(
     }
 }
 
+fn take_manager_output(
+    ip: Ipv4Addr,
+    port: u16,
+    result: &serde_json::Value,
+    db_path: &Path,
+    id: i64,
+    operation: &str,
+    label: &str,
+    summary: String,
+) -> Result<FinishedJob, String> {
+    let fetched = fetch_manager_output(ip, port, result, db_path, id, operation);
+    let output_path = completed_save_result(label, fetched.path, fetched.error)?;
+    Ok(FinishedJob {
+        summary,
+        output_path,
+    })
+}
+
+fn fetch_manager_output(
+    ip: Ipv4Addr,
+    port: u16,
+    result: &serde_json::Value,
+    db_path: &Path,
+    id: i64,
+    operation: &str,
+) -> OutputFetch {
+    let Some(outputs) = result.get("outputs").and_then(|value| value.as_array()) else {
+        return OutputFetch {
+            path: None,
+            error: None,
+        };
+    };
+    let Some(job_id) = manager_job_id(result) else {
+        return OutputFetch {
+            path: None,
+            error: Some("The Velocity manager reply was not valid.".into()),
+        };
+    };
+    let client = match http_client(Duration::from_secs(120)) {
+        Ok(client) => client,
+        Err(message) => {
+            return OutputFetch {
+                path: None,
+                error: Some(message),
+            };
+        }
+    };
+    let mut last_error = None;
+    let mut listed_any = false;
+    for name in output_order(operation) {
+        let listed = outputs
+            .iter()
+            .any(|item| item.get("id").and_then(|value| value.as_str()) == Some(*name));
+        if !listed {
+            continue;
+        }
+        listed_any = true;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(400));
+            }
+            let response = client
+                .get(format!("http://{ip}:{port}/v1/jobs/{job_id}/outputs/{name}"))
+                .send();
+            let response = match response {
+                Ok(response) => response,
+                Err(_) => {
+                    last_error = Some(format!("{name} did not download"));
+                    continue;
+                }
+            };
+            let status = response.status();
+            if !status.is_success() {
+                last_error = Some(format!("{name} did not download ({})", status.as_u16()));
+                continue;
+            }
+            let Ok(bytes) = response.bytes() else {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            };
+            if bytes.is_empty() {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            }
+            let Some(parent) = db_path.parent() else {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            };
+            let dir = parent.join("job-results").join(id.to_string());
+            if fs::create_dir_all(&dir).is_err() {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            }
+            let path = dir.join(output_file_name(name, &bytes));
+            if fs::write(&path, &bytes).is_err() {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            }
+            return OutputFetch {
+                path: Some(path.to_string_lossy().into_owned()),
+                error: None,
+            };
+        }
+    }
+    OutputFetch {
+        path: None,
+        error: if listed_any { last_error } else { None },
+    }
+}
+
+fn manager_job_id(result: &serde_json::Value) -> Option<&str> {
+    let id = result.get("job_id").and_then(|value| value.as_str())?;
+    if id.is_empty() || id.len() > 64 {
+        return None;
+    }
+    if id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        Some(id)
+    } else {
+        None
+    }
+}
+
 fn run_manager_upload(
     ip: Ipv4Addr,
     port: u16,
     request: &SaveJobRequest,
     library: &Option<String>,
+    db_path: &Path,
+    id: i64,
     stop: &AtomicBool,
 ) -> ManagerAttempt {
     let file = match payload_for_request(request, library) {
         Ok(file) => file,
         Err(message) => return ManagerAttempt::Rejected(message),
     };
-    let attempt = run_manager_upload_file(ip, port, request, &file, stop);
+    let label = operation_label(&request.operation).unwrap_or("Job");
+    let attempt = run_manager_upload_file(ip, port, request, &file, db_path, id, stop, label);
     discard_staging(&file);
     attempt
 }
@@ -882,7 +1147,10 @@ fn run_manager_upload_file(
     port: u16,
     request: &SaveJobRequest,
     file: &Path,
+    db_path: &Path,
+    id: i64,
     stop: &AtomicBool,
+    label: &str,
 ) -> ManagerAttempt {
     if stop.load(Ordering::SeqCst) {
         return ManagerAttempt::Rejected("cancelled".into());
@@ -915,7 +1183,17 @@ fn run_manager_upload_file(
     let Some(save_id) = uploaded.get("id").and_then(|value| value.as_str()) else {
         return ManagerAttempt::Rejected("The Velocity manager reply was not valid.".into());
     };
-    run_manager_job(ip, port, &request.operation, save_id, request, stop)
+    run_manager_job(
+        ip,
+        port,
+        &request.operation,
+        save_id,
+        request,
+        db_path,
+        id,
+        stop,
+        label,
+    )
 }
 
 fn run_api_job(
@@ -1099,8 +1377,12 @@ fn cancel_api(client: &reqwest::blocking::Client, base: &str, job_id: &str, read
     Ok(())
 }
 
-fn post_json(url: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let client = http_client(Duration::from_secs(60))?;
+fn post_json_with_timeout(
+    url: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let client = http_client(timeout)?;
     let response = client
         .post(url)
         .json(body)
@@ -1156,6 +1438,9 @@ pub(crate) fn api_job_body(request: &SaveJobRequest) -> serde_json::Value {
     if let Some(title) = request.title_id.as_deref().map(str::trim).filter(|value| sfo::looks_like_title_id(value)) {
         options.insert("title_id".into(), serde_json::Value::String(title.to_string()));
     }
+    if request.operation == "resign" {
+        options.insert("output_image".into(), serde_json::Value::String("true".into()));
+    }
     if !options.is_empty() {
         body["options"] = serde_json::Value::Object(options);
     }
@@ -1173,13 +1458,6 @@ pub(crate) fn artifact_name(name: &str) -> String {
         return "save.bin".into();
     }
     out
-}
-
-fn finished(summary: String) -> FinishedJob {
-    FinishedJob {
-        summary,
-        output_path: None,
-    }
 }
 
 pub(crate) fn api_wait_phase(state: &str) -> Option<&'static str> {
@@ -1466,7 +1744,100 @@ mod tests {
         let body = api_job_body(&job);
         assert_eq!(body["inputs"][0]["artifact_id"], "pending");
         assert_eq!(body["options"]["account_id"], "0123456789abcdef");
+        assert_eq!(body["options"]["output_image"], "true");
         assert!(body.get("read_token").is_none());
+    }
+
+    #[test]
+    fn resign_order_depends_on_whether_the_save_is_encrypted() {
+        assert_eq!(resign_steps(true), ["resign"]);
+        assert_eq!(resign_steps(false), ["encrypt", "resign", "decrypt"]);
+    }
+
+    fn seed_colocated_manager(conn: &Connection) {
+        conn.execute(
+            "
+            INSERT INTO consoles (
+              id, address, port, name, source, kind, link_state, environment, engine_ok,
+              last_seen_at, last_probe_at
+            )
+            VALUES
+              (
+                'ps5-test', '192.168.50.20', 9302, 'PlayStation', 'ddp', 'playstation', 'linked',
+                NULL, 0, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+              ),
+              (
+                'con-192-168-50-20-8888', '192.168.50.20', 8888, 'PlayStation', 'beacon', 'manager',
+                'unlinked', 'ps5-unverified', 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+              )
+            ",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn colocated_manager_stays_a_job_target_when_consoles_hides_the_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        seed_colocated_manager(&conn);
+        let visible = consoles::list(&conn).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].kind, "playstation");
+        let candidates = manager_candidates(&conn).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, "192.168.50.20:8888");
+    }
+
+    #[test]
+    fn catalog_job_names_the_manager_that_is_not_answering() {
+        let root = std::env::temp_dir().join(format!("velocity-catalog-job-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("test.db");
+        let conn = Connection::open(&db_path).unwrap();
+        db::migrate(&conn).unwrap();
+        seed_colocated_manager(&conn);
+        let mut job = request("decrypt");
+        job.save_id = "manager:con-192-168-50-20-8888:sav-ps5-alpha-1".into();
+        job.source = "192.168.50.20:8888".into();
+        job.path = "http://192.168.50.20:8888/".into();
+        let id = insert_job(&conn, &job).unwrap();
+        drop(conn);
+        let stop = AtomicBool::new(false);
+        let err = match execute(&job, &db_path, id, &stop) {
+            Err(message) => message,
+            Ok(_) => panic!("a catalog job ran without its manager"),
+        };
+        assert!(err.contains("192.168.50.20:8888"));
+        assert!(!err.contains("needs a Velocity manager"));
+        let conn = Connection::open(&db_path).unwrap();
+        let route: String = conn
+            .query_row("SELECT route FROM save_jobs WHERE id = ?1", [id], |row| row.get(0))
+            .unwrap();
+        assert_eq!(route, "manager");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catalog_manager_missing_names_the_source() {
+        assert_eq!(
+            catalog_manager_missing("192.168.50.248:8890"),
+            "The Velocity manager at 192.168.50.248:8890 is not answering."
+        );
+    }
+
+    #[test]
+    fn completed_manager_job_needs_the_downloaded_file() {
+        let missing = completed_save_result(
+            "Decrypt",
+            None,
+            Some("save-tree did not download (404)".into()),
+        );
+        assert_eq!(missing, Err("save-tree did not download (404)".into()));
+        assert!(manager_job_id(&serde_json::json!({"job_id":"job-1"})).is_some());
+        assert!(manager_job_id(&serde_json::json!({"job_id":"../job"})).is_none());
     }
 
     #[test]

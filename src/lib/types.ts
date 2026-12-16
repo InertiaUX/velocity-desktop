@@ -107,6 +107,8 @@ export type LibrarySave = {
 export type BackupChoice = {
   id: number
   title: string
+  titleId: string | null
+  titleName: string | null
   owner: string
   size: number
   downloaded: boolean
@@ -121,6 +123,10 @@ export type BackupStatus = {
   completedEntries: number
   totalEntries: number
   bytesWritten: number
+  transferring: boolean
+  currentFile: string | null
+  bytesReceived: number
+  bytesTotal: number | null
   outputDir: string | null
   error: string | null
   done: boolean
@@ -131,6 +137,7 @@ export type BackupStatus = {
   powerDeadlineUnixMs: number | null
   powerWindowMs: number
   preparing: boolean
+  freeBytes: number | null
 }
 
 export type BackupRun = {

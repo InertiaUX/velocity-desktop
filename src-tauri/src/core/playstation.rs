@@ -274,9 +274,7 @@ fn wait_for_http_reply(
                     }
                 }
             }
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(err) if keep_waiting_on_udp(&err) => {}
             Err(err) => return Err(CoreError::Io(err)),
         }
     }
@@ -379,7 +377,52 @@ fn bind_search_socket() -> Result<UdpSocket, CoreError> {
     let socket = UdpSocket::bind(("0.0.0.0", 0))?;
     socket.set_broadcast(true)?;
     socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+    disable_udp_connreset(&socket);
     Ok(socket)
+}
+
+/// Windows reports ICMP port unreachable as a UDP connection reset.
+/// Keep the PlayStation wait going so a closed loopback probe does not drop LAN replies.
+fn keep_waiting_on_udp(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+fn disable_udp_connreset(_socket: &UdpSocket) {
+    #[cfg(windows)]
+    {
+        let _ = windows_disable_udp_connreset(_socket);
+    }
+}
+
+#[cfg(windows)]
+fn windows_disable_udp_connreset(socket: &UdpSocket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SOCKET, WSAIoctl};
+
+    let mut returned = 0u32;
+    let enabled = 0u32;
+    let rc = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as SOCKET,
+            SIO_UDP_CONNRESET,
+            (&enabled as *const u32).cast(),
+            std::mem::size_of_val(&enabled) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn search_destinations() -> Vec<SocketAddr> {
@@ -441,9 +484,7 @@ fn collect_replies(socket: &UdpSocket, wait: Duration) -> Vec<PlaystationSightin
                 }
             }
             Ok(_) => {}
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(err) if keep_waiting_on_udp(&err) => {}
             Err(_) => break,
         }
     }
@@ -533,6 +574,49 @@ mod tests {
         assert_eq!(
             approval_prefix(&one).expect("one prefix"),
             "cd2662154e6d76b2b2b92e70c0cac3ccf534f9b74eb5b89819ec509083d00a50"
+        );
+    }
+
+    #[test]
+    fn udp_wait_continues_after_a_connection_reset() {
+        assert!(keep_waiting_on_udp(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        assert!(keep_waiting_on_udp(&std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        )));
+        assert!(keep_waiting_on_udp(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )));
+        assert!(!keep_waiting_on_udp(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn udp_wait_keeps_a_reply_after_a_closed_loopback_probe() {
+        let collector = bind_search_socket().expect("collector");
+        let dest = SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            collector.local_addr().expect("collector address").port(),
+        ));
+        let _ = collector.send_to(
+            &search_payload(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, DDP_PORT_REMOTE)),
+        );
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("sender");
+        let reply =
+            b"HTTP/1.1 200 Ok\nhost-id:A1B2C3D4E5F6\nhost-type:PS5\nhost-name:Living Room\n";
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let _ = sender.send_to(reply, dest);
+        });
+        let found = collect_replies(&collector, Duration::from_millis(900));
+        assert!(
+            found
+                .iter()
+                .any(|sighting| sighting.host_name.as_deref() == Some("Living Room")),
+            "closed loopback probe dropped the later PlayStation reply"
         );
     }
 
