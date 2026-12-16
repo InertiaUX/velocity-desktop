@@ -13,7 +13,9 @@ const PAIRING_KEY_HELPER: &str = "pairing_key_helper";
 const PAIRING_API_URL: &str = "pairing_api_url";
 const PAIRING_API_TOKEN: &str = "pairing_api_token";
 const AUTO_UPDATE: &str = "auto_update";
+const PAIRING_HOST_NAME: &str = "pairing_host_name";
 pub const DEFAULT_PAIRING_API_URL: &str = "https://api.vty.dev";
+pub const DEFAULT_PAIRING_HOST_NAME: &str = "Velocity Pairing";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +32,10 @@ pub struct DesktopSettings {
     /// Missing storage means auto-update stays on.
     #[serde(default)]
     pub auto_update: Option<bool>,
+    /// Name this computer shows during Data Transfer search.
+    /// When omitted, a settings save leaves the stored name alone.
+    #[serde(default)]
+    pub pairing_host_name: Option<String>,
 }
 
 pub fn load(conn: &Connection) -> Result<DesktopSettings, CoreError> {
@@ -44,7 +50,24 @@ pub fn load(conn: &Connection) -> Result<DesktopSettings, CoreError> {
                 .unwrap_or_else(|| DEFAULT_PAIRING_API_URL.into()),
         ),
         auto_update: Some(auto_update_enabled(conn)?),
+        pairing_host_name: Some(pairing_host_name(conn)?),
     })
+}
+
+pub fn pairing_host_name(conn: &Connection) -> Result<String, CoreError> {
+    Ok(get(conn, PAIRING_HOST_NAME)?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_PAIRING_HOST_NAME.into()))
+}
+
+pub fn clean_host_name(input: &str) -> Result<String, CoreError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(CoreError::InvalidSetting(
+            "Enter a name for this computer.".into(),
+        ));
+    }
+    Ok(trimmed.chars().take(32).collect())
 }
 
 pub fn auto_update_enabled(conn: &Connection) -> Result<bool, CoreError> {
@@ -138,6 +161,10 @@ pub fn update(conn: &Connection, incoming: DesktopSettings) -> Result<DesktopSet
         set(conn, AUTO_UPDATE, if enabled { "1" } else { "0" })?;
     }
 
+    if let Some(value) = incoming.pairing_host_name.as_deref() {
+        set(conn, PAIRING_HOST_NAME, &clean_host_name(value)?)?;
+    }
+
     load(conn)
 }
 
@@ -208,5 +235,20 @@ mod tests {
         folder_only.library_path = None;
         let kept = update(&conn, folder_only).expect("keep");
         assert_eq!(kept.auto_update, Some(false));
+    }
+
+    #[test]
+    fn the_computer_name_defaults_to_velocity_pairing() {
+        let conn = memory();
+        let loaded = load(&conn).expect("load");
+        assert_eq!(
+            loaded.pairing_host_name.as_deref(),
+            Some(DEFAULT_PAIRING_HOST_NAME)
+        );
+        let mut named = loaded.clone();
+        named.pairing_host_name = Some("Living room".into());
+        let saved = update(&conn, named).expect("save");
+        assert_eq!(saved.pairing_host_name.as_deref(), Some("Living room"));
+        assert!(clean_host_name(" ").is_err());
     }
 }

@@ -5,6 +5,33 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.1.2',
+    notes: [
+      'Saves in your library are marked Encrypted or Decrypted.',
+      'A finished job downloads on its own, then asks where to save the file.',
+      'You can sort saves by date, name, or account, and show encrypted or decrypted saves on their own.',
+      'The library folder is checked when you open Save Library, so macOS is not asked again on a timer.',
+      'Check for updates says you are on the current version when no update is published.',
+      'A path can be opened on this computer.',
+      'Validate and the other save jobs start without freezing the window.',
+      'Data Transfer lists the saves on the console so you can copy the ones you choose. Upload still sends a finished backup.',
+      'Download asks you to stand at the PS5, then counts down while you press the power button until it beeps.',
+      'After that, Download says Preparing to transfer while it loads the list. You can copy the saves you choose, or all of them.',
+      'The app icon is the Velocity V.',
+      'A finished encrypt or other save job stays visible at the bottom of the popup, and the result can be opened.',
+      'Encrypt sends the decrypted save folder, plus the original image and key that sit beside it.',
+      'A finished encrypt is not done until the image is saved on this computer.',
+      'A job Velocity refuses names the reason.',
+      'You can rename a console, and the name this computer shows during Data Transfer.',
+      'Re-sign and change region stay off for an encrypted save.',
+      'Re-sign updates param.sfo in the decrypted save on this computer.',
+      'Decrypt stays hidden on a decrypted save, and Encrypt stays hidden on an encrypted save.',
+      'You can drop or choose a save to copy it into the library folder.',
+      'Choosing a save that is already in the library still opens it.',
+      'Data Transfer can change the backup folder, and Save Library can switch to that folder.',
+    ],
+  },
+  {
     version: '0.1.1',
     notes: [
       'You can run a job on a save in your library.',

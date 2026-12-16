@@ -14,6 +14,7 @@ use super::consoles;
 use super::dt_upload::{self, UploadProgress, UploadTarget};
 use super::pairing;
 use super::paths::path_to_string;
+use super::settings;
 use crate::error::CoreError;
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,12 +136,14 @@ impl RestoreRuntime {
             .clone()
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "00000000".into());
+        let host_name = settings::pairing_host_name(conn)?;
         let target = UploadTarget {
             ps5_ip,
             bind_ip,
             host_id,
             firmware,
             backup_dir,
+            host_name,
         };
         let stop = Arc::clone(&session.stop);
         let handle = thread::spawn(move || {

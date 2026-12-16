@@ -4,6 +4,7 @@ export type DesktopSettings = {
   pairingKeyHelper?: string | null
   pairingApiUrl?: string | null
   autoUpdate?: boolean | null
+  pairingHostName?: string | null
 }
 
 export type CoreStatus = {
@@ -99,6 +100,16 @@ export type LibrarySave = {
   path: string
   coverDataUrl: string | null
   accountId: string | null
+  seal: 'encrypted' | 'decrypted' | null
+  createdAt: number | null
+}
+
+export type BackupChoice = {
+  id: number
+  title: string
+  owner: string
+  size: number
+  downloaded: boolean
 }
 
 export type BackupStatus = {
@@ -114,6 +125,12 @@ export type BackupStatus = {
   error: string | null
   done: boolean
   generation: number
+  awaitingSelection: boolean
+  choices: BackupChoice[]
+  awaitingReady: boolean
+  powerDeadlineUnixMs: number | null
+  powerWindowMs: number
+  preparing: boolean
 }
 
 export type BackupRun = {

@@ -10,15 +10,15 @@ Velocity is not affiliated with PlayStation or SIE.
 
 ## Install
 
-Version 0.1.1 is on [Releases](https://github.com/InertiaUX/velocity-desktop-releases/releases/tag/v0.1.1).
+Version 0.1.2 is on [Releases](https://github.com/InertiaUX/velocity-desktop-releases/releases/tag/v0.1.2).
 
 | Platform | File |
 | --- | --- |
-| macOS Apple Silicon | [Velocity-Desktop-0.1.1-macOS-arm64.dmg](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.1/Velocity-Desktop-0.1.1-macOS-arm64.dmg) |
-| macOS Intel | [Velocity-Desktop-0.1.1-macOS-x86_64.dmg](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.1/Velocity-Desktop-0.1.1-macOS-x86_64.dmg) |
-| Windows x64 | [Velocity-Desktop-0.1.1-windows-x64-setup.exe](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.1/Velocity-Desktop-0.1.1-windows-x64-setup.exe) |
-| Linux x64 AppImage | [Velocity-Desktop-0.1.1-linux-x64.AppImage](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.1/Velocity-Desktop-0.1.1-linux-x64.AppImage) |
-| Linux x64 deb | [Velocity-Desktop-0.1.1-linux-x64.deb](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.1/Velocity-Desktop-0.1.1-linux-x64.deb) |
+| macOS Apple Silicon | [Velocity-Desktop-0.1.2-macOS-arm64.dmg](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.2/Velocity-Desktop-0.1.2-macOS-arm64.dmg) |
+| macOS Intel | [Velocity-Desktop-0.1.2-macOS-x86_64.dmg](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.2/Velocity-Desktop-0.1.2-macOS-x86_64.dmg) |
+| Windows x64 | [Velocity-Desktop-0.1.2-windows-x64-setup.exe](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.2/Velocity-Desktop-0.1.2-windows-x64-setup.exe) |
+| Linux x64 AppImage | [Velocity-Desktop-0.1.2-linux-x64.AppImage](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.2/Velocity-Desktop-0.1.2-linux-x64.AppImage) |
+| Linux x64 deb | [Velocity-Desktop-0.1.2-linux-x64.deb](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.2/Velocity-Desktop-0.1.2-linux-x64.deb) |
 
 ## Develop
 

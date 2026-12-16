@@ -5,12 +5,13 @@
 //! hands back a one-time read token. No submit token is stored.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const API_WAIT: Duration = Duration::from_secs(10 * 60);
 const QUEUE_WAIT: &str = "Waiting for the API for your turn in the queue.";
 const WORKING: &str = "Velocity is working on the save.";
+#[cfg(test)]
 const OUTPUT_ORDER: &[&str] = &[
     "save-image",
     "save-tree",
@@ -290,6 +292,104 @@ fn finish(db_path: &Path, id: i64, outcome: Result<FinishedJob, String>, stop: &
     }
 }
 
+fn rewrite_open_save(request: &SaveJobRequest, db_path: &Path) -> Result<FinishedJob, String> {
+    let conn = db::open(db_path).map_err(|err| err.to_string())?;
+    let library = settings::load(&conn)
+        .map_err(|err| err.to_string())?
+        .library_path;
+    drop(conn);
+    let path = library_save_path(request, &library)?;
+    if sealed_image(&path) {
+        return Err(if request.operation == "resign" {
+            "Decrypt this save before re-signing.".into()
+        } else {
+            "Decrypt this save before changing its region.".into()
+        });
+    }
+    let sfo_path = param_sfo_path(&path).ok_or_else(|| {
+        format!("PARAM.SFO not found in {}.", path.display())
+    })?;
+    let mut bytes = fs::read(&sfo_path).map_err(|_| "PARAM.SFO could not be read.".to_string())?;
+    if request.operation == "resign" {
+        let account = clean_account(request.account_id.as_deref())
+            .ok_or_else(|| "Enter the account ID for re-sign.".to_string())?;
+        sfo::patch_account_id(&mut bytes, &account)?;
+    } else {
+        let title = request.title_id.as_deref().unwrap_or("").trim();
+        if !sfo::looks_like_title_id(title) {
+            return Err("Enter the new title ID, such as PPSA01234.".into());
+        }
+        sfo::patch_text(&mut bytes, "TITLE_ID", title)?;
+    }
+    let backup = sfo_path.with_file_name("param.sfo.bak");
+    if !backup.exists() {
+        fs::copy(&sfo_path, &backup).map_err(|_| "PARAM.SFO could not be backed up.".to_string())?;
+    }
+    fs::write(&sfo_path, &bytes).map_err(|_| "PARAM.SFO could not be saved.".to_string())?;
+    let summary = if request.operation == "resign" {
+        "Re-sign finished."
+    } else {
+        "Change region finished."
+    };
+    Ok(FinishedJob {
+        summary: summary.into(),
+        output_path: Some(sfo_path.to_string_lossy().into_owned()),
+    })
+}
+
+fn library_save_path(request: &SaveJobRequest, library: &Option<String>) -> Result<PathBuf, String> {
+    let Some(library) = library.as_deref().filter(|value| !value.is_empty()) else {
+        return Err("Choose a library folder before running a job on a saved file.".into());
+    };
+    let root = Path::new(library)
+        .canonicalize()
+        .map_err(|_| "The library folder could not be opened.".to_string())?;
+    let candidate = Path::new(&request.path)
+        .canonicalize()
+        .map_err(|_| "That save could not be opened.".to_string())?;
+    if !candidate.starts_with(&root) {
+        return Err("That save is not in the library folder.".into());
+    }
+    Ok(candidate)
+}
+
+fn sealed_image(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 2048 {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    file.read_exact(&mut byte).is_ok() && (byte[0] == 0x01 || byte[0] == 0x02)
+}
+
+fn param_sfo_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        let name = path.file_name()?.to_string_lossy();
+        return name.eq_ignore_ascii_case("param.sfo").then(|| path.to_path_buf());
+    }
+    let direct = [path.join("sce_sys").join("param.sfo"), path.join("param.sfo")];
+    if let Some(found) = direct.into_iter().find(|candidate| candidate.is_file()) {
+        return Some(found);
+    }
+    let entries = fs::read_dir(path).ok()?;
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if !child.is_dir() {
+            continue;
+        }
+        let nested = child.join("sce_sys").join("param.sfo");
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+    None
+}
+
 fn execute(
     request: &SaveJobRequest,
     db_path: &Path,
@@ -298,6 +398,10 @@ fn execute(
 ) -> Result<FinishedJob, String> {
     if stop.load(Ordering::SeqCst) {
         return Err("cancelled".into());
+    }
+    if request.operation == "resign" || request.operation == "reregion" {
+        note(db_path, id, "local", "Updating the open save.");
+        return rewrite_open_save(request, db_path);
     }
     let conn = db::open(db_path).map_err(|err| err.to_string())?;
     let api_url = settings::pairing_api_url(&conn).map_err(|err| err.to_string())?;
@@ -351,7 +455,9 @@ fn submit_api(
 ) -> Result<FinishedJob, String> {
     note(db_path, id, "api", QUEUE_WAIT);
     let file = payload_for_request(request, library)?;
-    run_api_job(api_url, &file, request, db_path, id, stop, label)
+    let result = run_api_job(api_url, &file, request, db_path, id, stop, label);
+    discard_staging(&file);
+    result
 }
 
 enum ManagerAttempt {
@@ -405,6 +511,9 @@ fn payload_for_request(request: &SaveJobRequest, library: &Option<String>) -> Re
         .map_err(|_| "That save could not be opened.".to_string())?;
     if !candidate.starts_with(&root) {
         return Err("That save is not in the library folder.".into());
+    }
+    if request.operation == "encrypt" {
+        return encrypt_payload(&candidate, &root);
     }
     choose_payload(&candidate)
 }
@@ -480,6 +589,253 @@ fn size_ok(path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+const ENCRYPT_SIDECARS: &[&str] = &["PS5IMAGE", "PS5KEY", "PS5PARAM_SIZE", "chives.json"];
+
+fn encrypt_payload(path: &Path, library: &Path) -> Result<PathBuf, String> {
+    if path.is_file() {
+        if sealed_image(path) {
+            return size_ok(path);
+        }
+        return Err("Encrypt needs the decrypted save folder.".into());
+    }
+    let sfo = param_sfo_path(path).ok_or_else(|| "That folder does not look like a decrypted save.".to_string())?;
+    let tree = save_tree_root(&sfo);
+    if !tree.starts_with(library) {
+        return Err("That save is not in the library folder.".into());
+    }
+    let mut extras = Vec::new();
+    for name in ENCRYPT_SIDECARS {
+        if tree.join(name).is_file() {
+            continue;
+        }
+        if let Some(found) = sidecar_beside(&tree, library, name) {
+            extras.push(found);
+        }
+    }
+    if !tree.join("PS5IMAGE").is_file() && !extras.iter().any(|item| file_name_is(item, "PS5IMAGE")) {
+        return Err("Encrypt needs the original image next to this save. Decrypt it on the console first.".into());
+    }
+    if !tree.join("chives.json").is_file() && !extras.iter().any(|item| file_name_is(item, "chives.json")) {
+        return Err("Encrypt needs the image details next to this save. Decrypt it on the console first.".into());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dest = std::env::temp_dir().join(format!("velocity-encrypt-{}-{stamp}.zip", std::process::id()));
+    write_store_zip(&dest, &tree, &extras)?;
+    match size_ok(&dest) {
+        Ok(path) => Ok(path),
+        Err(err) => {
+            discard_staging(&dest);
+            Err(err)
+        }
+    }
+}
+
+fn save_tree_root(sfo: &Path) -> PathBuf {
+    let parent = sfo.parent().unwrap_or(sfo);
+    if parent
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("sce_sys"))
+    {
+        parent.parent().unwrap_or(parent).to_path_buf()
+    } else {
+        parent.to_path_buf()
+    }
+}
+
+fn sidecar_beside(tree: &Path, library: &Path, name: &str) -> Option<PathBuf> {
+    let parent = tree.parent()?;
+    if !parent.starts_with(library) {
+        return None;
+    }
+    let candidate = parent.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
+fn file_name_is(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .is_some_and(|value| value.eq_ignore_ascii_case(name))
+}
+
+fn discard_staging(path: &Path) {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return;
+    };
+    if name.starts_with("velocity-encrypt-") && name.ends_with(".zip") {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn write_store_zip(dest: &Path, tree: &Path, extras: &[PathBuf]) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_tree(tree, tree, &mut files, 0)?;
+    for extra in extras {
+        let name = extra
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| "That save could not be opened.".to_string())?;
+        if files.iter().any(|(existing, _)| existing == name) {
+            continue;
+        }
+        files.push((name.to_string(), extra.clone()));
+    }
+    if files.is_empty() {
+        return Err("That save folder is empty.".into());
+    }
+    if files.len() > 256 {
+        return Err("That save has too many files to send.".into());
+    }
+    let mut out = fs::File::create(dest).map_err(|_| "That save could not be packed.".to_string())?;
+    let mut entries = Vec::new();
+    let mut offset: u32 = 0;
+    for (name, path) in &files {
+        if name.len() > 200 {
+            let _ = fs::remove_file(dest);
+            return Err("That save could not be packed.".into());
+        }
+        let bytes = fs::read(path).map_err(|_| "That save could not be opened.".to_string())?;
+        if bytes.len() > u32::MAX as usize {
+            let _ = fs::remove_file(dest);
+            return Err("That save is too large to send.".into());
+        }
+        let crc = crc32(&bytes);
+        let size = bytes.len() as u32;
+        let local = local_header(name, crc, size);
+        out.write_all(&local)
+            .and_then(|_| out.write_all(&bytes))
+            .map_err(|_| "That save could not be packed.".to_string())?;
+        entries.push((name.clone(), crc, size, offset));
+        offset = offset
+            .checked_add(local.len() as u32)
+            .and_then(|value| value.checked_add(size))
+            .ok_or_else(|| "That save is too large to send.".to_string())?;
+    }
+    let cd_start = offset;
+    for (name, crc, size, local_at) in &entries {
+        let header = central_header(name, *crc, *size, *local_at);
+        out.write_all(&header)
+            .map_err(|_| "That save could not be packed.".to_string())?;
+        offset = offset
+            .checked_add(header.len() as u32)
+            .ok_or_else(|| "That save is too large to send.".to_string())?;
+    }
+    let cd_size = offset.checked_sub(cd_start).ok_or_else(|| "That save could not be packed.".to_string())?;
+    out.write_all(&eocd(entries.len() as u16, cd_size, cd_start))
+        .map_err(|_| "That save could not be packed.".to_string())?;
+    Ok(())
+}
+
+fn collect_tree(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>, depth: usize) -> Result<(), String> {
+    if depth > 8 {
+        return Err("That save folder is nested too deep.".into());
+    }
+    let entries = fs::read_dir(dir).map_err(|_| "That save could not be opened.".to_string())?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_tree(root, &path, files, depth + 1)?;
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| "That save could not be opened.".to_string())?;
+        let name = rel
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if name.is_empty() || name.len() > 200 || name.contains("..") || name.starts_with('/') {
+            return Err("That save could not be packed.".into());
+        }
+        files.push((name, path));
+    }
+    Ok(())
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn put16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn local_header(name: &str, crc: u32, size: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(30 + name.len());
+    put32(&mut out, 0x0403_4b50);
+    put16(&mut out, 20);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put32(&mut out, crc);
+    put32(&mut out, size);
+    put32(&mut out, size);
+    put16(&mut out, name.len() as u16);
+    put16(&mut out, 0);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+fn central_header(name: &str, crc: u32, size: u32, local_at: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(46 + name.len());
+    put32(&mut out, 0x0201_4b50);
+    put16(&mut out, 20);
+    put16(&mut out, 20);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put32(&mut out, crc);
+    put32(&mut out, size);
+    put32(&mut out, size);
+    put16(&mut out, name.len() as u16);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put32(&mut out, 0);
+    put32(&mut out, local_at);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+fn eocd(count: u16, cd_size: u32, cd_start: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(22);
+    put32(&mut out, 0x0605_4b50);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, count);
+    put16(&mut out, count);
+    put32(&mut out, cd_size);
+    put32(&mut out, cd_start);
+    put16(&mut out, 0);
+    out
+}
+
 fn run_manager_job(
     ip: Ipv4Addr,
     port: u16,
@@ -516,6 +872,18 @@ fn run_manager_upload(
         Ok(file) => file,
         Err(message) => return ManagerAttempt::Rejected(message),
     };
+    let attempt = run_manager_upload_file(ip, port, request, &file, stop);
+    discard_staging(&file);
+    attempt
+}
+
+fn run_manager_upload_file(
+    ip: Ipv4Addr,
+    port: u16,
+    request: &SaveJobRequest,
+    file: &Path,
+    stop: &AtomicBool,
+) -> ManagerAttempt {
     if stop.load(Ordering::SeqCst) {
         return ManagerAttempt::Rejected("cancelled".into());
     }
@@ -564,14 +932,7 @@ fn run_api_job(
     }
     let base = api_url.trim_end_matches('/');
     let client = http_client(Duration::from_secs(30))?;
-    let submitted = client
-        .post(format!("{base}/v1/jobs"))
-        .json(&api_job_body(request))
-        .send()
-        .map_err(|_| "Velocity could not be reached. Keep this window open, or try again.".to_string())?;
-    if !submitted.status().is_success() {
-        return Err("Velocity did not accept the job.".into());
-    }
+    let submitted = submit_api_job(&client, &format!("{base}/v1/jobs"), request)?;
     let submitted: serde_json::Value = submitted
         .json()
         .map_err(|_| "The Velocity reply was not valid.".to_string())?;
@@ -603,7 +964,17 @@ fn run_api_job(
         let _ = cancel_api(&client, base, job_id, read_token);
         return Err("Velocity could not take the save.".into());
     }
-    poll_api(&client, base, job_id, read_token, db_path, id, stop, label)
+    poll_api(
+        &client,
+        base,
+        job_id,
+        read_token,
+        db_path,
+        id,
+        stop,
+        label,
+        &request.operation,
+    )
 }
 
 fn poll_api(
@@ -615,6 +986,7 @@ fn poll_api(
     id: i64,
     stop: &AtomicBool,
     label: &str,
+    operation: &str,
 ) -> Result<FinishedJob, String> {
     let deadline = Instant::now() + API_WAIT;
     loop {
@@ -652,7 +1024,8 @@ fn poll_api(
                 .unwrap_or(body);
             let summary = outcome(&result, label)?;
             let output_path = if state == "completed" {
-                fetch_named_output(base, job_id, read_token, &result, db_path, id)
+                let fetched = fetch_named_output(base, job_id, read_token, &result, db_path, id, operation);
+                completed_save_result(label, fetched.path, fetched.error)?
             } else {
                 None
             };
@@ -660,6 +1033,62 @@ fn poll_api(
         }
         thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn submit_api_job(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    request: &SaveJobRequest,
+) -> Result<reqwest::blocking::Response, String> {
+    let mut refusal = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(500));
+        }
+        let response = client.post(url).json(&api_job_body(request)).send().map_err(|_| {
+            "Velocity could not be reached. Keep this window open, or try again.".to_string()
+        })?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let body = response.text().unwrap_or_default();
+        refusal = submit_refusal(status, &body);
+        if !submit_can_retry(status) {
+            break;
+        }
+    }
+    Err(refusal)
+}
+
+pub(crate) fn submit_refusal(status: u16, body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(error_text);
+    match message {
+        Some(message) => format!("Velocity did not accept the job ({status}: {message})."),
+        None => format!("Velocity did not accept the job ({status})."),
+    }
+}
+
+pub(crate) fn submit_can_retry(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+pub(crate) fn completed_save_result(
+    label: &str,
+    output_path: Option<String>,
+    download_error: Option<String>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = output_path.filter(|path| !path.is_empty()) {
+        return Ok(Some(path));
+    }
+    if let Some(error) = download_error.filter(|error| !error.is_empty()) {
+        return Err(error);
+    }
+    let name = operation_label(label).unwrap_or(label);
+    Err(format!("{name} finished, but the result did not come back."))
 }
 
 fn cancel_api(client: &reqwest::blocking::Client, base: &str, job_id: &str, read_token: &str) -> Result<(), String> {
@@ -761,6 +1190,7 @@ pub(crate) fn api_wait_phase(state: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn preferred_output(result: &serde_json::Value) -> Option<&'static str> {
     let outputs = result.get("outputs")?.as_array()?;
     OUTPUT_ORDER.iter().copied().find(|name| {
@@ -770,15 +1200,31 @@ pub(crate) fn preferred_output(result: &serde_json::Value) -> Option<&'static st
     })
 }
 
-fn output_file_name(name: &str) -> String {
-    match name {
-        "inspect-report" => "inspect-report.json".into(),
-        "validate-report" => "validate-report.json".into(),
-        "transform-report" => "transform-report.json".into(),
-        "save-image" => "save-image.bin".into(),
-        "save-tree" => "save-tree.bin".into(),
+fn output_order(operation: &str) -> &'static [&'static str] {
+    match operation {
+        "inspect" => &["inspect-report"],
+        "validate" => &["validate-report"],
+        _ => &["save-image", "save-tree"],
+    }
+}
+
+pub(crate) fn output_file_name(name: &str, bytes: &[u8]) -> String {
+    let zip = bytes.len() >= 4 && bytes.starts_with(b"PK\x03\x04");
+    match (name, zip) {
+        ("inspect-report", _) => "inspect-report.json".into(),
+        ("validate-report", _) => "validate-report.json".into(),
+        ("transform-report", _) => "transform-report.json".into(),
+        ("save-image", _) => "save-image.bin".into(),
+        ("save-tree", true) => "save-tree.zip".into(),
+        ("save-tree", false) => "save-tree.bin".into(),
+        (_, true) => "result.zip".into(),
         _ => "result.bin".into(),
     }
+}
+
+struct OutputFetch {
+    path: Option<String>,
+    error: Option<String>,
 }
 
 fn fetch_named_output(
@@ -788,26 +1234,111 @@ fn fetch_named_output(
     result: &serde_json::Value,
     db_path: &Path,
     id: i64,
-) -> Option<String> {
-    let name = preferred_output(result)?;
-    let client = http_client(Duration::from_secs(120)).ok()?;
-    let response = client
-        .get(format!("{base}/v1/jobs/{job_id}/outputs/{name}"))
-        .bearer_auth(read_token)
-        .send()
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
+    operation: &str,
+) -> OutputFetch {
+    let Some(outputs) = result.get("outputs").and_then(|value| value.as_array()) else {
+        return OutputFetch {
+            path: None,
+            error: None,
+        };
+    };
+    let client = match http_client(Duration::from_secs(120)) {
+        Ok(client) => client,
+        Err(message) => {
+            return OutputFetch {
+                path: None,
+                error: Some(message),
+            };
+        }
+    };
+    let mut last_error = None;
+    let mut listed_any = false;
+    for name in output_order(operation) {
+        let listed = outputs
+            .iter()
+            .any(|item| item.get("id").and_then(|value| value.as_str()) == Some(*name));
+        if !listed {
+            continue;
+        }
+        listed_any = true;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(400));
+            }
+            let response = client
+                .get(format!("{base}/v1/jobs/{job_id}/outputs/{name}"))
+                .bearer_auth(read_token)
+                .send();
+            let response = match response {
+                Ok(response) => response,
+                Err(_) => {
+                    last_error = Some(format!("{name} did not download"));
+                    continue;
+                }
+            };
+            let status = response.status();
+            if !status.is_success() {
+                last_error = Some(format!("{name} did not download ({})", status.as_u16()));
+                continue;
+            }
+            let Ok(bytes) = response.bytes() else {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            };
+            if bytes.is_empty() {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            }
+            let Some(parent) = db_path.parent() else {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            };
+            let dir = parent.join("job-results").join(id.to_string());
+            if fs::create_dir_all(&dir).is_err() {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            }
+            let path = dir.join(output_file_name(name, &bytes));
+            if fs::write(&path, &bytes).is_err() {
+                last_error = Some(format!("{name} did not download"));
+                continue;
+            }
+            return OutputFetch {
+                path: Some(path.to_string_lossy().into_owned()),
+                error: None,
+            };
+        }
     }
-    let bytes = response.bytes().ok()?;
-    if bytes.is_empty() {
-        return None;
+    OutputFetch {
+        path: None,
+        error: if listed_any { last_error } else { None },
     }
-    let dir = db_path.parent()?.join("job-results").join(id.to_string());
-    fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(output_file_name(name));
-    fs::write(&path, &bytes).ok()?;
-    Some(path.to_string_lossy().into_owned())
+}
+
+pub fn save_output_to(conn: &Connection, id: i64, dest: &str) -> Result<String, String> {
+    let job = load_job(conn, id).map_err(|err| err.to_string())?;
+    let source = job
+        .output_path
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| "This job does not have a file to save.".to_string())?;
+    let src = PathBuf::from(&source);
+    if !src.is_file() {
+        return Err("The finished file is no longer there.".into());
+    }
+    let dest_path = PathBuf::from(dest.trim());
+    if dest_path.as_os_str().is_empty()
+        || !dest_path.is_absolute()
+        || dest_path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err("Choose where to save the result.".into());
+    }
+    if dest_path.is_dir() || dest_path.parent().is_none_or(|path| !path.is_dir()) {
+        return Err("That folder could not be opened.".into());
+    }
+    fs::copy(&src, &dest_path).map_err(|_| "The result could not be saved.".to_string())?;
+    Ok(dest_path.to_string_lossy().into_owned())
 }
 
 pub fn place_output(conn: &Connection, id: i64, beside: &str) -> Result<String, String> {
@@ -939,9 +1470,90 @@ mod tests {
     }
 
     #[test]
+    fn refused_submit_keeps_the_api_message() {
+        let body = r#"{"error":{"message":"queue full"}}"#;
+        assert_eq!(
+            submit_refusal(409, body),
+            "Velocity did not accept the job (409: queue full)."
+        );
+        assert_eq!(submit_refusal(400, "not json"), "Velocity did not accept the job (400).");
+        assert!(submit_can_retry(429));
+        assert!(submit_can_retry(500));
+        assert!(submit_can_retry(503));
+        assert!(!submit_can_retry(400));
+        assert!(!submit_can_retry(409));
+    }
+
+    #[test]
+    fn completed_encrypt_without_a_file_is_a_failure() {
+        let missing = completed_save_result("Encrypt", None, Some("save-image did not download (404)".into()));
+        assert_eq!(missing, Err("save-image did not download (404)".into()));
+        assert!(completed_save_result("Encrypt", None, None).is_err());
+        let saved = completed_save_result("Encrypt", Some("/tmp/save-image.bin".into()), None).unwrap();
+        assert_eq!(saved.as_deref(), Some("/tmp/save-image.bin"));
+    }
+
+    #[test]
     fn artifact_name_drops_unsafe_characters() {
         assert_eq!(artifact_name("my save.bin"), "mysave.bin");
         assert_eq!(artifact_name("@@@"), "save.bin");
+    }
+
+    #[test]
+    fn resign_updates_param_sfo_in_the_open_folder() {
+        let root = std::env::temp_dir().join(format!("velocity-resign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let save = root.join("game").join("slot");
+        fs::create_dir_all(save.join("sce_sys")).unwrap();
+        fs::write(save.join("sce_sys").join("param.sfo"), account_sfo()).unwrap();
+        let db_path = root.join("test.db");
+        let conn = Connection::open(&db_path).unwrap();
+        db::migrate(&conn).unwrap();
+        settings::update(
+            &conn,
+            settings::DesktopSettings {
+                library_path: Some(root.to_string_lossy().into_owned()),
+                ..settings::DesktopSettings::default()
+            },
+        )
+        .unwrap();
+        drop(conn);
+        let mut job = request("resign");
+        job.path = save.to_string_lossy().into_owned();
+        job.account_id = Some("0123456789abcdef".into());
+        let done = rewrite_open_save(&job, &db_path).unwrap();
+        assert_eq!(done.summary, "Re-sign finished.");
+        let bytes = fs::read(save.join("sce_sys").join("param.sfo")).unwrap();
+        assert_eq!(
+            &bytes[bytes.len() - 8..],
+            &[0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]
+        );
+        assert!(save.join("sce_sys").join("param.sfo.bak").is_file());
+        let sealed = root.join("sealed.bin");
+        fs::write(&sealed, vec![0x02u8; 2048]).unwrap();
+        job.path = sealed.to_string_lossy().into_owned();
+        match rewrite_open_save(&job, &db_path) {
+            Err(err) => assert!(err.contains("Decrypt")),
+            Ok(_) => panic!("a sealed save was re-signed"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn account_sfo() -> Vec<u8> {
+        let key = b"ACCOUNT_ID\0";
+        let value = [0u8; 8];
+        let key_off = 20 + 16;
+        let data_off = key_off + key.len();
+        let mut out = vec![0u8; data_off + value.len()];
+        out[..4].copy_from_slice(b"\x00PSF");
+        out[8..12].copy_from_slice(&(key_off as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(data_off as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&1u32.to_le_bytes());
+        out[22..24].copy_from_slice(&0x0004u16.to_le_bytes());
+        out[24..28].copy_from_slice(&8u32.to_le_bytes());
+        out[28..32].copy_from_slice(&8u32.to_le_bytes());
+        out[key_off..key_off + key.len()].copy_from_slice(key);
+        out
     }
 
     #[test]
@@ -954,6 +1566,38 @@ mod tests {
         let picked = choose_payload(&dir).unwrap();
         assert_eq!(picked.file_name().unwrap(), "sdimg_game.bin");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypt_packs_the_open_tree_and_sidecars_beside_it() {
+        let root = std::env::temp_dir().join(format!("velocity-encrypt-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bundle = root.join("bundle");
+        let save = bundle.join("game");
+        fs::create_dir_all(save.join("sce_sys")).unwrap();
+        fs::write(save.join("sce_sys").join("param.sfo"), b"\x00PSF").unwrap();
+        fs::write(save.join("data.bin"), b"SAVE").unwrap();
+        fs::write(bundle.join("PS5IMAGE"), vec![0x02u8; 32]).unwrap();
+        fs::write(bundle.join("chives.json"), b"{\"ok\":true}").unwrap();
+        fs::write(bundle.join("PS5KEY"), vec![0x11u8; 32]).unwrap();
+        let mut job = request("encrypt");
+        job.path = save.to_string_lossy().into_owned();
+        let library = Some(root.to_string_lossy().into_owned());
+        let packed = payload_for_request(&job, &library).unwrap();
+        let bytes = fs::read(&packed).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("sce_sys/param.sfo"));
+        assert!(text.contains("data.bin"));
+        assert!(text.contains("PS5IMAGE"));
+        assert!(text.contains("chives.json"));
+        assert!(text.contains("PS5KEY"));
+        discard_staging(&packed);
+        assert!(!packed.exists());
+        fs::remove_file(bundle.join("PS5IMAGE")).unwrap();
+        let err = payload_for_request(&job, &library).unwrap_err();
+        assert!(err.contains("original image"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1050,6 +1694,37 @@ mod tests {
         );
         assert_eq!(fs::read(&saved).unwrap(), b"DONE");
         assert_ne!(Path::new(&saved), original.as_path());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_zipped_save_tree_keeps_a_zip_name() {
+        assert_eq!(output_file_name("save-tree", b"PK\x03\x04tree"), "save-tree.zip");
+        assert_eq!(output_file_name("save-tree", b"IMAGE"), "save-tree.bin");
+        assert_eq!(output_file_name("save-image", b"PK\x03\x04"), "save-image.bin");
+    }
+
+    #[test]
+    fn save_output_to_uses_the_chosen_path() {
+        let root = std::env::temp_dir().join(format!("velocity-saveas-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("chosen")).unwrap();
+        let staged = root.join("staged.bin");
+        fs::write(&staged, b"DONE").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        let id = insert_job(&conn, &request("decrypt")).unwrap();
+        conn.execute(
+            "UPDATE save_jobs SET state = 'completed', output_path = ?1 WHERE id = ?2",
+            params![staged.to_string_lossy().to_string(), id],
+        )
+        .unwrap();
+        let dest = root.join("chosen").join("sdimg-decrypted.bin");
+        let saved = save_output_to(&conn, id, dest.to_str().unwrap()).unwrap();
+        assert_eq!(Path::new(&saved), dest.as_path());
+        assert_eq!(fs::read(&saved).unwrap(), b"DONE");
+        let outside = root.join("missing").join("nope.bin");
+        assert!(save_output_to(&conn, id, outside.to_str().unwrap()).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

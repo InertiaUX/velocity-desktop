@@ -1,9 +1,9 @@
-import { HashRouter, Route, Routes } from 'react-router'
+import { HashRouter, Navigate, Route, Routes } from 'react-router'
 import { DesktopLayout } from './layouts/DesktopLayout'
 import { AccountsPage } from './pages/AccountsPage'
 import { ActivityPage } from './pages/ActivityPage'
-import { BackupsPage } from './pages/BackupsPage'
 import { ConsolesPage } from './pages/ConsolesPage'
+import { DataTransferPage } from './pages/DataTransferPage'
 import { OverviewPage } from './pages/OverviewPage'
 import { SaveLibraryPage } from './pages/SaveLibraryPage'
 import { SettingsPage } from './pages/SettingsPage'
@@ -19,7 +19,8 @@ export default function App() {
             <Route path="consoles" element={<ConsolesPage />} />
             <Route path="accounts" element={<AccountsPage />} />
             <Route path="library" element={<SaveLibraryPage />} />
-            <Route path="backups" element={<BackupsPage />} />
+            <Route path="transfer" element={<DataTransferPage />} />
+            <Route path="backups" element={<Navigate to="/transfer" replace />} />
             <Route path="activity" element={<ActivityPage />} />
             <Route path="settings" element={<SettingsPage />} />
           </Route>

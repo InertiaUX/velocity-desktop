@@ -1,8 +1,10 @@
-//! Velocity-owned Data Transfer download (backup-all).
+//! Velocity-owned Data Transfer download.
 //!
-//! Public stage sequence: `0x91` approval, `0xA0` prepare, `0xB2` metadata and
-//! entries, GFP5 receive, `0x94` disconnect. Clean-room Velocity code. Does not
+//! Public stage sequence: `0x91` approval, `0xA0` prepare, `0xB2` metadata,
+//! then the saves the user chose, GFP5 receive, `0x94` disconnect. The command
+//! channel stays open between selections. Clean-room Velocity code.
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -297,10 +299,43 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode(&digest)
 }
 
+/// One save the console listed in its catalogue.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveChoice {
+    pub id: u32,
+    pub title: String,
+    pub owner: String,
+    pub size: u64,
+    pub downloaded: bool,
+}
+
+/// What the user wants to do with the open download session.
+#[derive(Debug, Clone)]
+pub enum DownloadPick {
+    /// Copy these catalogue ids. Already-copied ids are skipped.
+    Entries(Vec<u32>),
+    /// Leave the session. The console is disconnected.
+    Close,
+}
+
 pub trait DownloadProgress: Send {
     fn phase(&mut self, message: &str);
     fn entry(&mut self, entry_id: u32, index: usize, total: usize);
     fn approved(&mut self, _hardware_id: u32, _variant: u32) {}
+    /// Block until the user is standing at the console.
+    fn confirm_ready(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// The console is waiting for the power button. `window` is the time left.
+    fn begin_power_window(&mut self, _window: Duration) {}
+    fn end_power_window(&mut self) {}
+    /// The console is building the list of saves the user can copy.
+    fn begin_prepare(&mut self) {}
+    /// Block until the user picks saves or closes the session.
+    fn choose(&mut self, _choices: &[SaveChoice]) -> Result<DownloadPick, String> {
+        Ok(DownloadPick::Close)
+    }
 }
 
 /// Run backup-all into `output_dir`. Returns the root manifest.
@@ -331,7 +366,8 @@ pub fn download_all(
     progress.phase("Connecting to the PlayStation");
     let mut command =
         DtChannel::connect_with_retry(command_addr, key_source, version, stop, COMMAND_CONNECT_WAIT)?;
-    progress.phase("Waiting for console approval");
+    progress.confirm_ready()?;
+    progress.phase("Asking the PS5 to allow the download.");
     let mut approved = false;
     let mut last_reject = None;
     'approval: for candidate in approval_tries(target.hardware_id, target.saved_variant, firmware) {
@@ -352,23 +388,31 @@ pub fn download_all(
         );
         let sub = command.request(CMD_POWER, &power_body, stop)?;
         let power_deadline = Instant::now() + POWER_DEADLINE;
+        let mut window_open = false;
         loop {
             if stop.load(Ordering::SeqCst) {
+                progress.end_power_window();
                 return Err("Backup cancelled.".into());
             }
             let reply = command.response(CMD_POWER, sub, stop)?;
             if reply.result == 0 {
+                progress.end_power_window();
                 progress.approved(candidate.hardware, candidate.variant);
                 approved = true;
                 break 'approval;
             }
             if reply.result == RESULT_POWER_WAIT {
                 if Instant::now() >= power_deadline {
-                    return Err("The PlayStation did not approve the backup in time. Press the power button once if it asks, then try Backup all again.".into());
+                    progress.end_power_window();
+                    return Err("The PS5 did not approve in time. Press the power button until it beeps, then let go, and try the download again.".into());
                 }
-                progress.phase("Press the PS5 power button once if it asks. Velocity is still waiting.");
+                if !window_open {
+                    progress.begin_power_window(power_deadline.saturating_duration_since(Instant::now()));
+                    window_open = true;
+                }
                 continue;
             }
+            progress.end_power_window();
             last_reject = Some(reply.result);
             // 0x17 is a hardware mismatch. 0x16 has also cleared after another
             // hardware id, client variant, host id, or firmware field.
@@ -383,48 +427,153 @@ pub fn download_all(
         return Err(approval_reject_message(last_reject.unwrap_or(0x16)));
     }
 
+    progress.begin_prepare();
     progress.phase("Opening the save data channel");
     let mut data =
         DtChannel::connect_with_retry(data_addr, key_source, version, stop, DATA_CONNECT_WAIT)?;
     progress.phase("Asking the console to gather save metadata");
     download_metadata(&mut data, output_dir, stop, progress)?;
 
-    let entry_ids = list_save_entry_ids(&output_dir.join("metadata.db"))?;
-    let mut entries = Vec::new();
-    let total = entry_ids.len();
-    for (index, entry_id) in entry_ids.iter().copied().enumerate() {
-        if stop.load(Ordering::SeqCst) {
-            return Err("Backup cancelled.".into());
+    let mut choices = list_save_choices(&output_dir.join("metadata.db"))?;
+    let copied = copy_chosen_saves(&mut data, output_dir, stop, progress, &mut choices);
+    let disconnect = disconnect_command(&mut command);
+    let (entries, cancelled) = match copied {
+        Ok(copied) => (copied.entries, copied.cancelled),
+        Err(err) => {
+            let _ = disconnect;
+            return Err(err);
         }
-        progress.entry(entry_id, index + 1, total);
-        progress.phase(&format!("Downloading save {entry_id}"));
-        let manifest = download_entry(&mut data, entry_id, output_dir, stop)?;
-        entries.push(manifest);
+    };
+    if let Err(err) = disconnect {
+        if !entries.is_empty() {
+            let _ = write_root_manifest(output_dir, console_id, &target.address, &entries);
+        }
+        return Err(err);
     }
 
-    progress.phase("Finishing the console session");
-    let bye = command.request(CMD_DISCONNECT, &0u64.to_le_bytes(), stop)?;
-    let bye_reply = command.response(CMD_DISCONNECT, bye, stop)?;
+    if entries.is_empty() {
+        let _ = fs::remove_dir_all(output_dir);
+        if cancelled {
+            return Err("Backup cancelled.".into());
+        }
+        progress.phase("Download closed. No saves were copied.");
+        return Ok(RootManifest {
+            console_id: console_id.to_string(),
+            address: target.address.clone(),
+            created_at: chrono_utc_now(),
+            entry_ids: Vec::new(),
+            entries,
+        });
+    }
+
+    write_root_manifest(output_dir, console_id, &target.address, &entries)?;
+    if cancelled {
+        return Err("Backup cancelled.".into());
+    }
+    progress.phase("Download finished");
+    Ok(RootManifest {
+        console_id: console_id.to_string(),
+        address: target.address.clone(),
+        created_at: chrono_utc_now(),
+        entry_ids: entries.iter().map(|entry| entry.entry_id).collect(),
+        entries,
+    })
+}
+
+fn write_root_manifest(
+    output_dir: &Path,
+    console_id: &str,
+    address: &str,
+    entries: &[EntryManifest],
+) -> Result<(), String> {
+    let root = RootManifest {
+        console_id: console_id.to_string(),
+        address: address.to_string(),
+        created_at: chrono_utc_now(),
+        entry_ids: entries.iter().map(|entry| entry.entry_id).collect(),
+        entries: entries.to_vec(),
+    };
+    let json = serde_json::to_vec_pretty(&root).map_err(|err| err.to_string())?;
+    fs::write(output_dir.join("manifest.json"), json).map_err(|err| err.to_string())
+}
+
+struct CopiedSaves {
+    entries: Vec<EntryManifest>,
+    cancelled: bool,
+}
+
+fn copy_chosen_saves(
+    data: &mut DtChannel,
+    output_dir: &Path,
+    stop: &AtomicBool,
+    progress: &mut dyn DownloadProgress,
+    choices: &mut [SaveChoice],
+) -> Result<CopiedSaves, String> {
+    let mut entries = Vec::new();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(CopiedSaves {
+                entries,
+                cancelled: true,
+            });
+        }
+        let pick = match progress.choose(choices) {
+            Ok(pick) => pick,
+            Err(err) if err == "Backup cancelled." => {
+                return Ok(CopiedSaves {
+                    entries,
+                    cancelled: true,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        let ids = match pick {
+            DownloadPick::Close => break,
+            DownloadPick::Entries(ids) => fresh_ids(choices, &ids),
+        };
+        if ids.is_empty() {
+            continue;
+        }
+        let total = ids.len();
+        for (index, entry_id) in ids.iter().copied().enumerate() {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(CopiedSaves {
+                    entries,
+                    cancelled: true,
+                });
+            }
+            progress.entry(entry_id, index + 1, total);
+            let title = choices
+                .iter()
+                .find(|choice| choice.id == entry_id)
+                .map(|choice| choice.title.as_str())
+                .unwrap_or("save");
+            progress.phase(&format!("Downloading {title} ({}/{})", index + 1, total));
+            let manifest = download_entry(data, entry_id, output_dir, stop)?;
+            if let Some(choice) = choices.iter_mut().find(|choice| choice.id == entry_id) {
+                choice.downloaded = true;
+            }
+            entries.push(manifest);
+        }
+    }
+    Ok(CopiedSaves {
+        entries,
+        cancelled: false,
+    })
+}
+
+fn disconnect_command(command: &mut DtChannel) -> Result<(), String> {
+    // A cancel flag must not block the closing message. The body is tiny.
+    let ignore = AtomicBool::new(false);
+    let bye = command.request(CMD_DISCONNECT, &0u64.to_le_bytes(), &ignore)?;
+    let bye_reply = command.response(CMD_DISCONNECT, bye, &ignore)?;
     if bye_reply.result != 0 {
         return Err(format!(
             "The PlayStation did not accept disconnect (0x{:x}).",
             bye_reply.result
         ));
     }
-
-    let created_at = chrono_utc_now();
-    let root = RootManifest {
-        console_id: console_id.to_string(),
-        address: target.address.clone(),
-        created_at,
-        entry_ids,
-        entries,
-    };
-    let manifest_path = output_dir.join("manifest.json");
-    let json = serde_json::to_vec_pretty(&root).map_err(|err| err.to_string())?;
-    fs::write(manifest_path, json).map_err(|err| err.to_string())?;
-    progress.phase("Backup finished");
-    Ok(root)
+    Ok(())
 }
 
 fn download_metadata(
@@ -550,21 +699,124 @@ fn download_entry(
 }
 
 pub fn list_save_entry_ids(metadata_db: &Path) -> Result<Vec<u32>, String> {
+    Ok(list_save_choices(metadata_db)?
+        .into_iter()
+        .map(|choice| choice.id)
+        .collect())
+}
+
+/// Saves from the console catalogue. Titles are the folder names the console sent.
+pub fn list_save_choices(metadata_db: &Path) -> Result<Vec<SaveChoice>, String> {
     let conn = Connection::open(metadata_db).map_err(|err| err.to_string())?;
+    let users = load_user_names(&conn);
     let mut stmt = conn
-        .prepare("SELECT id FROM dir_entry_info_tbl WHERE target_type = 3 ORDER BY id")
+        .prepare(
+            "SELECT id, path, actual_size FROM dir_entry_info_tbl WHERE target_type = 3 ORDER BY id",
+        )
         .map_err(|err| err.to_string())?;
     let rows = stmt
-        .query_map([], |row| row.get::<_, i64>(0))
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2).unwrap_or(0),
+            ))
+        })
         .map_err(|err| err.to_string())?;
-    let mut ids = Vec::new();
+    let mut choices = Vec::new();
     for row in rows {
-        let id = row.map_err(|err| err.to_string())?;
-        if id >= 0 && id <= u32::MAX as i64 {
-            ids.push(id as u32);
+        let (id, path, size) = row.map_err(|err| err.to_string())?;
+        if id < 0 || id > u32::MAX as i64 {
+            continue;
+        }
+        choices.push(SaveChoice {
+            id: id as u32,
+            title: entry_title(&path),
+            owner: owner_label(&path, &users),
+            size: u64::try_from(size).unwrap_or(0),
+            downloaded: false,
+        });
+    }
+    choices.sort_by(|left, right| {
+        left.title
+            .to_lowercase()
+            .cmp(&right.title.to_lowercase())
+            .then(left.id.cmp(&right.id))
+    });
+    Ok(choices)
+}
+
+fn load_user_names(conn: &Connection) -> HashMap<u64, String> {
+    let mut names = HashMap::new();
+    let mut stmt = match conn.prepare(
+        "SELECT user_id, user_name, login_id, online_id FROM user_info_tbl",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return names,
+    };
+    let rows = match stmt.query_map([], |row| {
+        let id: i64 = row.get(0)?;
+        let user_name: Option<String> = row.get(1).ok().flatten();
+        let login_id: Option<String> = row.get(2).ok().flatten();
+        let online_id: Option<String> = row.get(3).ok().flatten();
+        Ok((id, user_name, login_id, online_id))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return names,
+    };
+    for row in rows.flatten() {
+        if row.0 < 0 {
+            continue;
+        }
+        let label = [row.1, row.2, row.3]
+            .into_iter()
+            .flatten()
+            .find(|value| !value.is_empty());
+        if let Some(label) = label {
+            names.insert(row.0 as u64, label);
         }
     }
-    Ok(ids)
+    names
+}
+
+fn entry_title(path: &str) -> String {
+    path.split('/')
+        .filter(|part| !part.is_empty())
+        .next_back()
+        .unwrap_or("Save")
+        .to_string()
+}
+
+fn owner_label(path: &str, users: &HashMap<u64, String>) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let id_text = parts
+        .windows(2)
+        .find(|pair| pair[0].eq_ignore_ascii_case("home"))
+        .map(|pair| pair[1]);
+    let Some(id_text) = id_text else {
+        return "Console".into();
+    };
+    if let Ok(id) = u64::from_str_radix(id_text, 16) {
+        if let Some(name) = users.get(&id) {
+            return name.clone();
+        }
+    }
+    id_text.to_string()
+}
+
+/// Catalogue ids from `requested` that have not been copied yet, in request order.
+pub fn fresh_ids(choices: &[SaveChoice], requested: &[u32]) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for id in requested {
+        if choices
+            .iter()
+            .any(|choice| choice.id == *id && !choice.downloaded)
+            && !ids.contains(id)
+        {
+            ids.push(*id);
+        }
+    }
+    ids
 }
 
 fn chrono_utc_now() -> String {
@@ -712,6 +964,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list_save_entry_ids(&db).unwrap(), vec![4, 9]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalogue_uses_the_folder_name_and_account() {
+        let dir = std::env::temp_dir().join(format!(
+            "velocity-dt-choices-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("metadata.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE user_info_tbl (user_id INTEGER, user_name TEXT, login_id TEXT, online_id TEXT);
+             INSERT INTO user_info_tbl VALUES (287454020, 'Player', 'login', 'online');
+             CREATE TABLE dir_entry_info_tbl (id INTEGER, path TEXT, actual_size INTEGER, target_type INTEGER);
+             INSERT INTO dir_entry_info_tbl VALUES (7, '/user/home/11223344/savedata_prospero/PPSA12345/', 4096, 3);
+             INSERT INTO dir_entry_info_tbl VALUES (8, '/user/app/package/', 10, 1);",
+        )
+        .unwrap();
+        let choices = list_save_choices(&db).unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].id, 7);
+        assert_eq!(choices[0].title, "PPSA12345");
+        assert_eq!(choices[0].owner, "Player");
+        assert_eq!(choices[0].size, 4096);
+        assert!(!choices[0].downloaded);
+        let picked = fresh_ids(&choices, &[7, 7, 99]);
+        assert_eq!(picked, vec![7]);
         let _ = fs::remove_dir_all(&dir);
     }
 

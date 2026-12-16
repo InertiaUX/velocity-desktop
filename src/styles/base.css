@@ -143,6 +143,20 @@ input {
   overflow-wrap: anywhere;
 }
 
+button.path-link,
+span.path-link {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
 .btn {
   margin-top: 12px;
   border: 1px solid var(--line-strong);
@@ -380,6 +394,10 @@ input {
   color: var(--ok);
 }
 
+.drop-tile.is-dropping {
+  border-color: var(--blue);
+}
+
 .save-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
@@ -502,7 +520,22 @@ input {
   width: min(640px, 100%);
   max-height: calc(100dvh - 48px);
   overflow: hidden;
-  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) auto auto;
+}
+
+.job-status {
+  display: grid;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.job-status p {
+  margin: 0;
+}
+
+.job-status.is-ok strong {
+  color: var(--ok);
 }
 
 .modal-scroll {
@@ -548,6 +581,23 @@ input {
   gap: 8px;
 }
 
+.save-picker {
+  max-height: 280px;
+  overflow: auto;
+}
+
+.save-picker .save-list-item {
+  align-items: center;
+}
+
+.save-picker label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  cursor: pointer;
+}
+
 .save-list-item {
   display: flex;
   justify-content: space-between;
@@ -572,6 +622,7 @@ input {
   white-space: nowrap;
 }
 
+.save-seal,
 .save-psn {
   color: var(--muted);
   font-weight: 400;
@@ -582,6 +633,79 @@ input {
   color: var(--muted);
   font-size: 0.86rem;
   flex-shrink: 0;
+}
+
+.power-wait {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.power-ring-wrap {
+  position: relative;
+  width: 120px;
+  height: 120px;
+}
+
+.power-ring {
+  width: 120px;
+  height: 120px;
+}
+
+.power-ring-track,
+.power-ring-value {
+  fill: none;
+  stroke-width: 6;
+}
+
+.power-ring-track {
+  stroke: var(--line);
+}
+
+.power-ring-value {
+  stroke: var(--blue);
+  stroke-linecap: round;
+}
+
+.prepare-line {
+  margin: 8px 0 0;
+  font-size: 1.15rem;
+  text-align: center;
+}
+
+.prepare-dots span {
+  animation: prepare-dot 1.2s infinite;
+  opacity: 0;
+}
+
+.prepare-dots span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.prepare-dots span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes prepare-dot {
+  0%,
+  20% {
+    opacity: 0;
+  }
+  50%,
+  100% {
+    opacity: 1;
+  }
+}
+
+.power-seconds {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  font-size: 1.6rem;
+  font-weight: 600;
 }
 
 .pair-wait {

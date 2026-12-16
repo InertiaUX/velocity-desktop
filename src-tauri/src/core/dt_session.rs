@@ -19,6 +19,7 @@ pub const COMMAND_PORT: u16 = 1004;
 pub const DATA_PORT: u16 = 1005;
 
 const CONNECT_WAIT: Duration = Duration::from_secs(2);
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 const IO_SLICE: Duration = Duration::from_millis(200);
 const CONNECT_RETRY_STEP: Duration = Duration::from_secs(1);
 
@@ -67,16 +68,24 @@ impl DtChannel {
                 return Err("Backup cancelled.".into());
             }
             match TcpStream::connect_timeout(&addr, CONNECT_WAIT) {
-                Ok(stream) => return Self::finish_connect(stream, key_source, version, stop),
-                Err(err) => {
-                    last_err = err.to_string();
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    std::thread::sleep(CONNECT_RETRY_STEP.min(remaining));
-                }
+                Ok(stream) => match Self::finish_connect(stream, key_source, version, stop) {
+                    Ok(channel) => return Ok(channel),
+                    Err(err) if handshake_can_retry(&err) => last_err = err,
+                    Err(err) => return Err(err),
+                },
+                Err(err) => last_err = err.to_string(),
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(CONNECT_RETRY_STEP.min(remaining));
+        }
+        if handshake_can_retry(&last_err) {
+            return Err(
+                "The PlayStation did not finish the Data Transfer handshake. Leave it on the home screen and try again."
+                    .into(),
+            );
         }
         Err(format!(
             "Velocity could not reach the PlayStation Data Transfer port {addr}. {last_err}"
@@ -107,8 +116,15 @@ impl DtChannel {
             &mut stream,
             &mut server_hello,
             stop,
-            Instant::now() + CONNECT_WAIT,
-        )?;
+            Instant::now() + HANDSHAKE_WAIT,
+        )
+        .map_err(|err| {
+            if handshake_can_retry(&err) {
+                "The PlayStation did not finish the Data Transfer handshake.".into()
+            } else {
+                err
+            }
+        })?;
         let server_value = pairing_dt::client_value(&server_hello);
         let keys = key_source.derive(&client_value, &server_value, stop)?;
 
@@ -220,6 +236,13 @@ impl DtChannel {
     }
 }
 
+fn handshake_can_retry(err: &str) -> bool {
+    err.contains("pairing handshake")
+        || err.contains("closed the pairing")
+        || err.contains("Data Transfer handshake")
+        || err.contains("could not start the Data Transfer handshake")
+}
+
 fn random_bytes(buf: &mut [u8]) {
     if std::fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(buf))
@@ -255,6 +278,19 @@ pub fn firmware_body_value(firmware: Option<&str>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unfinished_hello_can_be_tried_again() {
+        assert!(handshake_can_retry(
+            "The PS5 did not finish the pairing handshake."
+        ));
+        assert!(handshake_can_retry(
+            "The PlayStation did not finish the Data Transfer handshake."
+        ));
+        assert!(!handshake_can_retry(
+            "Velocity could not find a key source for this backup."
+        ));
+    }
 
     #[test]
     fn protocol_version_picks_14_family() {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { save as pickSavePath } from '@tauri-apps/plugin-dialog'
 import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener'
 import {
   cancelSaveJob,
@@ -7,9 +8,10 @@ import {
   saveJobResult,
   startSaveJob,
 } from '../lib/core'
-import { isUnknownGame, saveSourceLabel, type GameGroup } from '../lib/library'
+import { arrangeSaves, isUnknownGame, saveSourceLabel, type GameGroup, type SaveSort } from '../lib/library'
 import type { LibrarySave, PsnAccount, SaveJob } from '../lib/types'
 import { Loading } from './Loading'
+import { PathLink } from './PathLink'
 
 type GameSavesModalProps = {
   game: GameGroup
@@ -17,8 +19,58 @@ type GameSavesModalProps = {
   onClose: () => void
 }
 
-type PromptKind = 'open' | 'save'
-type PromptChoice = PromptKind | 'later'
+type PromptChoice = 'open' | 'later'
+
+function finishedLine(operation: string): string {
+  if (operation === 'encrypt') {
+    return 'Encrypt finished.'
+  }
+  if (operation === 'decrypt') {
+    return 'Decrypt finished.'
+  }
+  if (operation === 'resign') {
+    return 'Re-sign finished.'
+  }
+  if (operation === 'reregion') {
+    return 'Change region finished.'
+  }
+  if (operation === 'validate') {
+    return 'Validate finished.'
+  }
+  if (operation === 'inspect') {
+    return 'Inspect finished.'
+  }
+  return 'Finished.'
+}
+
+function fileNameOf(path: string): string {
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  return slash >= 0 ? path.slice(slash + 1) : path
+}
+
+function resultFileName(saveName: string, operation: string, outputPath: string): string {
+  const base = fileNameOf(outputPath)
+  if (base.includes('report')) {
+    return base
+  }
+  const dot = base.lastIndexOf('.')
+  const ext = dot > 0 ? base.slice(dot) : ''
+  const stem = (saveName || 'save').replace(/[\\/:*?"<>|]/g, '').trim() || 'save'
+  const kind =
+    operation === 'decrypt'
+      ? 'decrypted'
+      : operation === 'encrypt'
+        ? 'encrypted'
+        : operation === 'reregion'
+          ? 'region'
+          : 'finished'
+  return `${stem}-${kind}${ext}`
+}
+
+function folderOf(path: string): string {
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  return slash > 0 ? path.slice(0, slash) : ''
+}
 
 const ACTIONS = [
   { id: 'inspect', label: 'Inspect' },
@@ -37,11 +89,23 @@ function psnFor(save: LibrarySave, accounts: PsnAccount[]): string | null {
   return name ? name : null
 }
 
+function sealLabel(seal: LibrarySave['seal']): string | null {
+  if (seal === 'encrypted') {
+    return 'Encrypted'
+  }
+  if (seal === 'decrypted') {
+    return 'Decrypted'
+  }
+  return null
+}
+
 function saveTitle(save: LibrarySave, accounts: PsnAccount[]) {
   const psn = psnFor(save, accounts)
+  const seal = sealLabel(save.seal)
   return (
     <span className="save-list-title">
       <span className="save-list-name">{save.saveName || 'Unnamed save'}</span>
+      {seal ? <span className="save-seal">{seal}</span> : null}
       {psn ? <span className="save-psn">{psn}</span> : null}
     </span>
   )
@@ -59,7 +123,9 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
   const [action, setAction] = useState<string | null>(null)
   const [job, setJob] = useState<SaveJob | null>(null)
   const [busy, setBusy] = useState(false)
-  const [prompt, setPrompt] = useState<PromptKind | null>(null)
+  const [prompt, setPrompt] = useState<'open' | null>(null)
+  const [savedAt, setSavedAt] = useState<{ label: string; path: string } | null>(null)
+  const [sort, setSort] = useState<SaveSort>('name')
   const [error, setError] = useState<string | null>(null)
   const alive = useRef(true)
   const promptWait = useRef<((choice: PromptChoice) => void) | null>(null)
@@ -108,9 +174,21 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
   )
     ? (chosen[0]?.titleId?.trim() ?? '')
     : ''
+  const needsDecrypt = chosen.some((save) => save.seal === 'encrypted')
+  function actionVisible(id: string): boolean {
+    if (id === 'decrypt' && chosen.length > 0 && chosen.every((save) => save.seal === 'decrypted')) {
+      return false
+    }
+    if (id === 'encrypt' && chosen.length > 0 && chosen.every((save) => save.seal === 'encrypted')) {
+      return false
+    }
+    return true
+  }
   const regionTitleId = useExistingTitle ? sharedTitleId : titleId.trim()
   const running = busy && job?.state === 'running'
+  const visibleSaves = arrangeSaves(game.saves, sort, (save) => psnFor(save, accounts))
   const count = game.saves.length
+  const visibleCount = visibleSaves.length
   const subject =
     chosen.length === 1
       ? chosen[0]?.saveName || 'this save'
@@ -124,6 +202,7 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
     setAction(null)
     setJob(null)
     setPrompt(null)
+    setSavedAt(null)
     setError(null)
   }
 
@@ -136,8 +215,8 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
     setError(null)
   }
 
-  function ask(kind: PromptKind): Promise<PromptChoice> {
-    setPrompt(kind)
+  function ask(): Promise<PromptChoice> {
+    setPrompt('open')
     return new Promise((resolve) => {
       promptWait.current = resolve
     })
@@ -204,19 +283,47 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
         if (finished.state === 'failed' || finished.state === 'cancelled') {
           return
         }
-        if (finished.outputPath && finished.state === 'completed') {
-          const kind = finished.operation === 'resign' ? 'open' : 'save'
-          const choice = await ask(kind)
+        if (finished.state !== 'completed') {
+          return
+        }
+        if (!finished.outputPath) {
+          setError('Velocity finished, but the result did not come back.')
+          continue
+        }
+        if (finished.operation === 'resign') {
+          const choice = await ask()
           if (!alive.current) {
             return
           }
           if (choice === 'open') {
-            await openPath(finished.outputPath)
+            try {
+              await openPath(finished.outputPath)
+            } catch (err) {
+              setError(err instanceof Error ? err.message : String(err))
+            }
           }
-          if (choice === 'save') {
-            const saved = await saveJobResult(finished.id, save.path)
-            await revealItemInDir(saved)
-          }
+          continue
+        }
+        const folder = folderOf(save.path)
+        const name = resultFileName(save.saveName, finished.operation, finished.outputPath)
+        const dest = await pickSavePath({
+          title: 'Save the result',
+          defaultPath: folder ? `${folder}/${name}` : name,
+        })
+        if (!alive.current) {
+          return
+        }
+        if (!dest) {
+          setSavedAt({ label: 'Downloaded to', path: finished.outputPath })
+          continue
+        }
+        const saved = await saveJobResult(finished.id, dest)
+        setSavedAt({ label: 'Saved to', path: saved })
+        setError(null)
+        try {
+          await revealItemInDir(saved)
+        } catch {
+          // The file is already saved. The path stays in the popup.
         }
       }
     } catch (err) {
@@ -276,8 +383,28 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                 />
                 Select multiple
               </label>
+              <label className="field">
+                Sort saves
+                <select value={sort} onChange={(event) => setSort(event.target.value as SaveSort)}>
+                  <option value="newest">Newest</option>
+                  <option value="oldest">Oldest</option>
+                  <option value="name">Name, A to Z</option>
+                  <option value="name-desc">Name, Z to A</option>
+                  <option value="account">Account</option>
+                  <option value="encrypted">Encrypted only</option>
+                  <option value="decrypted">Decrypted only</option>
+                </select>
+              </label>
+              {sort === 'encrypted' || sort === 'decrypted' ? (
+                <p className="muted">
+                  {visibleCount === 0
+                    ? `No ${sort} saves in this list.`
+                    : `Showing ${visibleCount} ${sort} ${visibleCount === 1 ? 'save' : 'saves'}.`}
+                </p>
+              ) : null}
+              {visibleCount === 0 ? null : (
               <ul className="save-list">
-                {game.saves.map((save) => {
+                {visibleSaves.map((save) => {
                   const picked = checked.includes(save.id)
                   return (
                     <li className="save-list-item" key={save.id}>
@@ -299,6 +426,7 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                   )
                 })}
               </ul>
+              )}
             </>
           ) : (
             <div className="save-actions">
@@ -311,7 +439,7 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                 ))}
               </ul>
               <div className="btn-row">
-                {ACTIONS.map((item) => (
+                {ACTIONS.filter((item) => actionVisible(item.id)).map((item) => (
                   <button
                     key={item.id}
                     className={actionClass(item.id)}
@@ -342,10 +470,13 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
               ) : (
                 <p className="muted">Add an account in Accounts before re-signing.</p>
               )}
+              {needsDecrypt ? (
+                <p className="muted">Decrypt this save before re-signing it or changing its region.</p>
+              ) : null}
               <button
                 className={actionClass('resign')}
                 type="button"
-                disabled={!runtime || busy || accountHex === ''}
+                disabled={!runtime || busy || accountHex === '' || needsDecrypt}
                 onClick={() => void run('resign')}
               >
                 Re-sign
@@ -371,55 +502,64 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
               <button
                 className={actionClass('reregion')}
                 type="button"
-                disabled={!runtime || busy || regionTitleId === ''}
+                disabled={!runtime || busy || regionTitleId === '' || needsDecrypt}
                 onClick={() => void run('reregion')}
               >
                 Change region
               </button>
-              {running && job ? <Loading label={job.phase || 'Working on the save.'} /> : null}
-              {job && job.state === 'failed' && job.error ? <p className="error">{job.error}</p> : null}
-              {job && job.state === 'completed' && !prompt ? (
-                <p className="muted">{job.summary || job.phase}</p>
-              ) : null}
-              {prompt === 'open' ? (
-                <div className="save-actions">
-                  <p>Open the finished save?</p>
-                  <div className="btn-row">
-                    <button className="btn btn-small" type="button" onClick={() => answer('open')}>
-                      Open
-                    </button>
-                    <button className="btn btn-small" type="button" onClick={() => answer('later')}>
-                      Not now
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-              {prompt === 'save' ? (
-                <div className="save-actions">
-                  <p>Download the result?</p>
-                  <div className="btn-row">
-                    <button className="btn btn-small" type="button" onClick={() => answer('save')}>
-                      Download
-                    </button>
-                    <button className="btn btn-small" type="button" onClick={() => answer('later')}>
-                      Not now
-                    </button>
-                  </div>
-                </div>
-              ) : null}
             </div>
           )}
-          {error ? <p className="error">{error}</p> : null}
         </div>
+        {screen === 'job' && (running || job || prompt || savedAt || error) ? (
+          <div
+            className={
+              job?.state === 'failed' || error
+                ? 'job-status is-bad'
+                : job?.state === 'completed'
+                  ? 'job-status is-ok'
+                  : 'job-status'
+            }
+            aria-live="polite"
+          >
+            {running && job ? <Loading label={job.phase || 'Working on the save.'} /> : null}
+            {job && job.state === 'failed' && job.error ? <p className="error">{job.error}</p> : null}
+            {job && job.state === 'completed' && !prompt ? (
+              <p>
+                <strong>{finishedLine(job.operation)}</strong>{' '}
+                {savedAt ? (
+                  <>
+                    {savedAt.label} <PathLink path={savedAt.path} />
+                  </>
+                ) : (
+                  job.summary || job.phase
+                )}
+              </p>
+            ) : null}
+            {prompt === 'open' ? (
+              <div className="save-actions">
+                <p>Open the finished save?</p>
+                <div className="btn-row">
+                  <button className="btn btn-small" type="button" onClick={() => answer('open')}>
+                    Open
+                  </button>
+                  <button className="btn btn-small" type="button" onClick={() => answer('later')}>
+                    Not now
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {error ? <p className="error">{error}</p> : null}
+          </div>
+        ) : null}
         <div className="btn-row modal-actions">
           {screen === 'pick' && selectMultiple ? (
             <button
               className="btn btn-small"
               type="button"
-              disabled={checked.length === 0}
+              disabled={!checked.some((id) => visibleSaves.some((save) => save.id === id))}
               onClick={() => {
                 const saves = checked
-                  .map((id) => game.saves.find((save) => save.id === id))
+                  .map((id) => visibleSaves.find((save) => save.id === id))
                   .filter((save): save is LibrarySave => save !== undefined)
                 if (saves.length > 0) {
                   openJob(saves)

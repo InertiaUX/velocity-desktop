@@ -41,7 +41,7 @@ pub fn snapshot(state: &CoreState) -> Result<CoreStatus, CoreError> {
         settings,
         console_count: consoles::count(&conn)?,
         account_count: super::accounts::count(&conn)?,
-        library_count: super::library::folder_count(&conn)?,
+        library_count: state.library_count.lock().map(|count| *count).unwrap_or(0),
         active_jobs: u32::from(state.backup.status()?.active)
             + u32::from(state.restore.status()?.active)
             + super::save_jobs::active_count(&conn)?,

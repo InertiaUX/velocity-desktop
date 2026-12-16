@@ -1,6 +1,4 @@
-import { useMemo, useState } from 'react'
-import { BackupWizard } from '../components/BackupWizard'
-import { RestoreWizard } from '../components/RestoreWizard'
+import { useEffect, useMemo, useState } from 'react'
 import { ConsoleArt } from '../components/ConsoleArt'
 import { EmptyState } from '../components/EmptyState'
 import { Loading } from '../components/Loading'
@@ -17,6 +15,7 @@ import {
   pickFolder,
   probeConsole,
   refreshConsoles,
+  renameConsole,
   unpairConsole,
 } from '../lib/core'
 import type { ConsoleRecord, UsbAccount } from '../lib/types'
@@ -58,7 +57,7 @@ function secondaryLine(console: ConsoleRecord): string {
 }
 
 export function ConsolesPage() {
-  const { runtime, consoles, refresh } = useDesktop()
+  const { runtime, consoles, refresh, status } = useDesktop()
   const [manualAddress, setManualAddress] = useState('')
   const [manualKind, setManualKind] = useState<'playstation' | 'manager'>('playstation')
   const [busy, setBusy] = useState<string | null>(null)
@@ -68,24 +67,19 @@ export function ConsolesPage() {
   const [usbAccounts, setUsbAccounts] = useState<UsbAccount[]>([])
   const [usbChoice, setUsbChoice] = useState('')
   const [pairingId, setPairingId] = useState<string | null>(null)
-  const [backupId, setBackupId] = useState<string | null>(null)
-  const [restoreId, setRestoreId] = useState<string | null>(null)
+  const [nameDraft, setNameDraft] = useState('')
 
   const selected = useMemo(
     () => consoles.find((console) => console.id === selectedId) ?? null,
     [consoles, selectedId],
   )
+  useEffect(() => {
+    setNameDraft(selected?.name ?? '')
+  }, [selected?.id, selected?.name])
+
   const pairingConsole = useMemo(
     () => consoles.find((console) => console.id === pairingId) ?? null,
     [consoles, pairingId],
-  )
-  const backupConsole = useMemo(
-    () => consoles.find((console) => console.id === backupId) ?? null,
-    [consoles, backupId],
-  )
-  const restoreConsole = useMemo(
-    () => consoles.find((console) => console.id === restoreId) ?? null,
-    [consoles, restoreId],
   )
 
   async function run(kind: string, work: () => Promise<void>) {
@@ -106,6 +100,7 @@ export function ConsolesPage() {
 
   function selectConsole(console: ConsoleRecord) {
     setSelectedId(console.id)
+    setNameDraft(console.name)
     setAccountDraft('')
     setUsbAccounts([])
     setUsbChoice('')
@@ -121,13 +116,13 @@ export function ConsolesPage() {
       <header className="page-header">
         <h1>Consoles</h1>
         <p className="muted">
-          Locate PlayStations and Velocity managers. Pair a PS5 when you need
-          to.
+          Locate PlayStations and Velocity managers. Pair a PS5, then move saves
+          from Data Transfer.
         </p>
       </header>
       {error ? <p className="error">{error}</p> : null}
       {busy === 'ps-scan' ? <Loading label="Searching for PlayStations." /> : null}
-      {busy === 'scan' ? <Loading label="Searching for Velocity." /> : null}
+      {busy === 'scan' ? <Loading label="Searching for a Velocity engine." /> : null}
       {busy === 'refresh' ? <Loading label="Checking saved consoles." /> : null}
 
       <section className="panel locator-bar">
@@ -164,7 +159,7 @@ export function ConsolesPage() {
                 })
               }
             >
-              {busy === 'scan' ? 'Scanning…' : 'Find Velocity'}
+              {busy === 'scan' ? 'Scanning…' : 'Find Velocity Engine'}
             </button>
             <button
               className="btn"
@@ -276,26 +271,6 @@ export function ConsolesPage() {
                       Pair
                     </button>
                   ) : null}
-                  {console.kind === 'playstation' && console.linkState === 'linked' ? (
-                    <>
-                      <button
-                        className="btn btn-small"
-                        type="button"
-                        disabled={!runtime || busy !== null}
-                        onClick={() => setBackupId(console.id)}
-                      >
-                        Backup all
-                      </button>
-                      <button
-                        className="btn btn-small"
-                        type="button"
-                        disabled={!runtime || busy !== null}
-                        onClick={() => setRestoreId(console.id)}
-                      >
-                        Restore
-                      </button>
-                    </>
-                  ) : null}
                   <button
                     className="btn btn-small"
                     type="button"
@@ -384,6 +359,29 @@ export function ConsolesPage() {
             <p className="error">{selected.lastError}</p>
           ) : null}
 
+          <form
+            className="field-row"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void run(`rename-${selected.id}`, async () => {
+                const saved = await renameConsole(selected.id, nameDraft)
+                setNameDraft(saved.name)
+              })
+            }}
+          >
+            <input
+              className="field"
+              value={nameDraft}
+              onChange={(event) => setNameDraft(event.target.value)}
+              disabled={!runtime || busy !== null}
+              aria-label="Console name"
+              maxLength={32}
+            />
+            <button className="btn" type="submit" disabled={!runtime || busy !== null || nameDraft.trim() === ''}>
+              {busy === `rename-${selected.id}` ? 'Saving…' : 'Rename'}
+            </button>
+          </form>
+
           {selected.kind !== 'playstation' ? (
             <p className="muted">
               {selected.environment === 'host-preview'
@@ -394,27 +392,10 @@ export function ConsolesPage() {
             <div className="pair-panel">
               <p className="muted">
                 This PS5 is paired on this computer
-                {selected.pairedAt ? ` · ${selected.pairedAt}` : ''}. Backup all
-                copies encrypted saves over Data Transfer. Restore sends a backup
-                back to this PS5.
+                {selected.pairedAt ? ` · ${selected.pairedAt}` : ''}. Download and
+                upload saves from Data Transfer.
               </p>
               <div className="console-tile-actions">
-                <button
-                  className="btn btn-small"
-                  type="button"
-                  disabled={!runtime || busy !== null}
-                  onClick={() => setBackupId(selected.id)}
-                >
-                  Backup all saves
-                </button>
-                <button
-                  className="btn btn-small"
-                  type="button"
-                  disabled={!runtime || busy !== null}
-                  onClick={() => setRestoreId(selected.id)}
-                >
-                  Restore
-                </button>
                 <button
                   className="btn btn-small"
                   type="button"
@@ -450,6 +431,7 @@ export function ConsolesPage() {
         <PairWizard
           key={pairingConsole.id}
           console={pairingConsole}
+          computerName={status?.settings.pairingHostName?.trim() || 'Velocity Pairing'}
           busy={busy}
           runtime={Boolean(runtime)}
           accountDraft={accountDraft}
@@ -492,29 +474,6 @@ export function ConsolesPage() {
         />
       ) : null}
 
-      {backupConsole && backupConsole.kind === 'playstation' && backupConsole.linkState === 'linked' ? (
-        <BackupWizard
-          key={backupConsole.id}
-          console={backupConsole}
-          runtime={Boolean(runtime)}
-          onClose={() => {
-            setBackupId(null)
-            void refresh()
-          }}
-        />
-      ) : null}
-
-      {restoreConsole && restoreConsole.kind === 'playstation' && restoreConsole.linkState === 'linked' ? (
-        <RestoreWizard
-          key={restoreConsole.id}
-          console={restoreConsole}
-          runtime={Boolean(runtime)}
-          onClose={() => {
-            setRestoreId(null)
-            void refresh()
-          }}
-        />
-      ) : null}
     </div>
   )
 }

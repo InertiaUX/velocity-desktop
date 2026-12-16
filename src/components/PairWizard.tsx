@@ -16,6 +16,7 @@ type PairStep = {
 
 type PairWizardProps = {
   console: ConsoleRecord
+  computerName: string
   busy: string | null
   runtime: boolean
   accountDraft: string
@@ -29,7 +30,11 @@ type PairWizardProps = {
   onClose: () => void
 }
 
-function pairWaitStatus(consoleName: string, network: PairingStatus | null): string {
+function pairWaitStatus(
+  consoleName: string,
+  computerName: string,
+  network: PairingStatus | null,
+): string {
   if (network?.paired) {
     return `Pairing saved for ${consoleName}.`
   }
@@ -37,7 +42,7 @@ function pairWaitStatus(consoleName: string, network: PairingStatus | null): str
     return network.message || `${consoleName} connected. Pairing was not saved.`
   }
   if (network?.searchSeen) {
-    return `${consoleName} found Velocity Pairing. Waiting for the console to connect.`
+    return `${consoleName} found ${computerName}. Waiting for the console to connect.`
   }
   if (network?.active) {
     return `Waiting for ${consoleName} to connect.`
@@ -45,7 +50,7 @@ function pairWaitStatus(consoleName: string, network: PairingStatus | null): str
   return network?.message ?? 'Starting the pairing network service…'
 }
 
-function pairSteps(console: ConsoleRecord): PairStep[] {
+function pairSteps(console: ConsoleRecord, computerName: string): PairStep[] {
   const steps: PairStep[] = []
   if (!console.reachable) {
     steps.push({
@@ -61,8 +66,8 @@ function pairSteps(console: ConsoleRecord): PairStep[] {
   })
   steps.push({
     id: 'wait',
-    title: 'Select Velocity Pairing',
-    body: 'Select Velocity Pairing when it appears. After the console connects, keep this window open until pairing finishes. The PS5 may say it cannot transfer data. That can happen during pairing.',
+    title: `Select ${computerName}`,
+    body: `Select ${computerName} when it appears. After the console connects, keep this window open until pairing finishes. The PS5 may say it cannot transfer data. That can happen during pairing.`,
     wait: true,
   })
   steps.push({
@@ -76,6 +81,7 @@ function pairSteps(console: ConsoleRecord): PairStep[] {
 
 export function PairWizard({
   console,
+  computerName,
   busy,
   runtime,
   accountDraft,
@@ -88,7 +94,7 @@ export function PairWizard({
   onPair,
   onClose,
 }: PairWizardProps) {
-  const [steps] = useState(() => pairSteps(console))
+  const [steps] = useState(() => pairSteps(console, computerName))
   const [index, setIndex] = useState(0)
   const [network, setNetwork] = useState<PairingStatus | null>(null)
   const [networkError, setNetworkError] = useState<string | null>(null)
@@ -176,7 +182,7 @@ export function PairWizard({
         {step.wait ? (
           <div className="pair-wait" aria-live="polite">
             <p className="pair-wait-status">
-              {pairWaitStatus(console.name, network)}
+              {pairWaitStatus(console.name, computerName, network)}
             </p>
             <ul className="pair-wait-list">
               <li className={network?.connected ? 'is-done' : 'is-waiting'}>

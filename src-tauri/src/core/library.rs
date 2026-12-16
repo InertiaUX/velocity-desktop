@@ -16,6 +16,8 @@ const MAX_DEPTH: usize = 8;
 const MAX_ITEMS: usize = 400;
 const MAX_COVER_BYTES: u64 = 2 * 1024 * 1024;
 const IMAGE_SCAN_BYTES: usize = 64 * 1024;
+/// Same floor the worker uses so a tiny file is not called an encrypted image.
+const MIN_IMAGE_BYTES: u64 = 2048;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +31,10 @@ pub struct LibrarySave {
     pub path: String,
     pub cover_data_url: Option<String>,
     pub account_id: Option<String>,
+    /// `encrypted` for a sealed PS4 or PS5 image, `decrypted` for an open save tree.
+    pub seal: Option<String>,
+    /// File creation time in unix seconds, or the modified time when creation is unavailable.
+    pub created_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,15 +73,6 @@ pub fn list(conn: &Connection) -> Result<Vec<LibrarySave>, CoreError> {
             .then(left.save_name.cmp(&right.save_name))
     });
     Ok(saves)
-}
-
-pub fn folder_count(conn: &Connection) -> Result<u32, CoreError> {
-    let settings = settings::load(conn)?;
-    let mut saves = Vec::new();
-    if let Some(path) = settings.library_path.as_deref() {
-        scan_folder(Path::new(path), &mut saves)?;
-    }
-    Ok(saves.len() as u32)
 }
 
 fn scan_folder(root: &Path, saves: &mut Vec<LibrarySave>) -> Result<(), CoreError> {
@@ -174,6 +171,8 @@ fn save_from_tree(root: &Path, dir: &Path) -> Result<LibrarySave, CoreError> {
         path: dir.to_string_lossy().into_owned(),
         cover_data_url: cover,
         account_id: folder_account_id(dir),
+        seal: seal_from_sfo(sfo_bytes.as_deref()),
+        created_at: created_at(dir),
     })
 }
 
@@ -193,7 +192,19 @@ fn save_from_image(root: &Path, file: &Path) -> Result<LibrarySave, CoreError> {
         path: file.to_string_lossy().into_owned(),
         cover_data_url: None,
         account_id: folder_account_id(file),
+        seal: seal_from_image(file, &bytes),
+        created_at: created_at(file),
     })
+}
+
+fn created_at(path: &Path) -> Option<i64> {
+    let meta = fs::metadata(path).ok()?;
+    let stamp = meta.created().or_else(|_| meta.modified()).ok()?;
+    let secs = stamp
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    i64::try_from(secs).ok()
 }
 
 fn folder_account_id(path: &Path) -> Option<String> {
@@ -288,6 +299,26 @@ fn platform_from(title_id: Option<&str>) -> Option<String> {
         Some("ps4".into())
     } else {
         None
+    }
+}
+
+fn seal_from_sfo(bytes: Option<&[u8]>) -> Option<String> {
+    let bytes = bytes?;
+    if bytes.len() >= 4 && bytes.starts_with(b"\x00PSF") {
+        Some("decrypted".into())
+    } else {
+        None
+    }
+}
+
+fn seal_from_image(path: &Path, bytes: &[u8]) -> Option<String> {
+    let len = path.metadata().ok()?.len();
+    if len < MIN_IMAGE_BYTES {
+        return None;
+    }
+    match bytes.first().copied() {
+        Some(0x01) | Some(0x02) => Some("encrypted".into()),
+        _ => None,
     }
 }
 
@@ -457,6 +488,8 @@ fn append_manager_saves(conn: &Connection, saves: &mut Vec<LibrarySave>) -> Resu
                 path: format!("http://{}:{}/", console.address, console.port),
                 cover_data_url: cover,
                 account_id: account_id_from_raw(save.account_id.as_deref()),
+                seal: None,
+                created_at: None,
             });
         }
     }
@@ -506,19 +539,117 @@ fn b64(data: &[u8]) -> String {
     out
 }
 
+pub fn import_save(conn: &Connection, source: &str) -> Result<String, CoreError> {
+    let settings = settings::load(conn)?;
+    let Some(library) = settings.library_path.as_deref().filter(|value| !value.is_empty()) else {
+        return Err(CoreError::InvalidSetting(
+            "Choose a library folder before adding a save.".into(),
+        ));
+    };
+    let root = Path::new(library)
+        .canonicalize()
+        .map_err(|_| CoreError::InvalidSetting("The library folder could not be opened.".into()))?;
+    if !root.is_dir() {
+        return Err(CoreError::InvalidSetting(
+            "The library folder could not be opened.".into(),
+        ));
+    }
+    let src = Path::new(source)
+        .canonicalize()
+        .map_err(|_| CoreError::InvalidSetting("That save could not be opened.".into()))?;
+    if src == root || root.starts_with(&src) {
+        return Err(CoreError::InvalidSetting(
+            "Choose a save, not the folder that holds the library.".into(),
+        ));
+    }
+    if src.starts_with(&root) {
+        return Ok(src.to_string_lossy().into_owned());
+    }
+    let dest = unique_destination(&root, &src)?;
+    if src.is_dir() {
+        copy_tree(&src, &dest, 0).map_err(|_| {
+            let _ = fs::remove_dir_all(&dest);
+            CoreError::InvalidSetting("That save could not be copied.".into())
+        })?;
+    } else if src.is_file() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|_| {
+                CoreError::InvalidSetting("The library folder could not be opened.".into())
+            })?;
+        }
+        fs::copy(&src, &dest).map_err(|_| CoreError::InvalidSetting("That save could not be copied.".into()))?;
+    } else {
+        return Err(CoreError::InvalidSetting("That save could not be opened.".into()));
+    }
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+fn unique_destination(root: &Path, source: &Path) -> Result<PathBuf, CoreError> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| CoreError::InvalidSetting("That save could not be opened.".into()))?;
+    let direct = root.join(name);
+    if !direct.exists() {
+        return Ok(direct);
+    }
+    let stem = source
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("save");
+    let ext = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| format!(".{value}"))
+        .unwrap_or_default();
+    for index in 2..100 {
+        let candidate = root.join(format!("{stem} {index}{ext}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(CoreError::InvalidSetting(
+        "The library folder already has that save.".into(),
+    ))
+}
+
+fn copy_tree(src: &Path, dest: &Path, depth: usize) -> Result<(), std::io::Error> {
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let child = dest.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_tree(&path, &child, depth + 1)?;
+        } else if file_type.is_file() {
+            fs::copy(&path, &child)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::db;
     use crate::core::settings::{self, DesktopSettings};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir() -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("velocity-library-{stamp}"));
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("velocity-library-{stamp}-{n}"));
         fs::create_dir_all(&dir).expect("temp dir");
         dir
     }
@@ -584,6 +715,7 @@ mod tests {
         assert_eq!(saves.len(), 1);
         assert_eq!(saves[0].title_id.as_deref(), Some("PPSA01547"));
         assert_eq!(saves[0].title_name, "Library Game");
+        assert_eq!(saves[0].seal.as_deref(), Some("decrypted"));
         assert!(
             saves[0]
                 .cover_data_url
@@ -614,6 +746,7 @@ mod tests {
         assert_eq!(saves.len(), 1);
         assert_eq!(saves[0].title_id.as_deref(), Some("PPSA01547"));
         assert_eq!(saves[0].save_name, "SAVEDATA1");
+        assert!(saves[0].seal.is_none());
         assert!(saves[0].cover_data_url.is_none());
         assert!(saves[0].account_id.is_none());
         let _ = fs::remove_dir_all(root);
@@ -645,5 +778,71 @@ mod tests {
         );
         assert!(account_id_from_raw(Some("not-an-id")).is_none());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sealed_image_is_tagged_and_a_zip_is_not() {
+        let root = temp_dir();
+        let mut ps5 = vec![0x02u8];
+        ps5.resize(2048, 0);
+        let mut ps4 = vec![0x01u8];
+        ps4.resize(2048, 0);
+        let mut zip = b"PK\x03\x04".to_vec();
+        zip.resize(2048, 0);
+        fs::write(root.join("sdimg_SEALED"), &ps5).expect("ps5 image");
+        fs::write(root.join("sdimg_PS4"), &ps4).expect("ps4 image");
+        fs::write(root.join("sdimg_ARCHIVE.zip"), &zip).expect("zip");
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        db::migrate(&conn).expect("migrate");
+        settings::update(
+            &conn,
+            DesktopSettings {
+                library_path: Some(root.to_string_lossy().into_owned()),
+                backup_path: None,
+                ..DesktopSettings::default()
+            },
+        )
+        .expect("settings");
+        let saves = list(&conn).expect("list");
+        let seal = |name: &str| {
+            saves
+                .iter()
+                .find(|save| save.save_name == name)
+                .and_then(|save| save.seal.clone())
+        };
+        assert_eq!(seal("SEALED").as_deref(), Some("encrypted"));
+        assert_eq!(seal("PS4").as_deref(), Some("encrypted"));
+        assert!(seal("ARCHIVE.zip").is_none());
+        assert!(saves
+            .iter()
+            .find(|save| save.save_name == "SEALED")
+            .and_then(|save| save.created_at)
+            .is_some());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn import_copies_a_save_into_the_library() {
+        let library = temp_dir();
+        let outside = temp_dir();
+        fs::write(outside.join("sdimg_SLOT"), b"image").expect("source");
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        db::migrate(&conn).expect("migrate");
+        settings::update(
+            &conn,
+            DesktopSettings {
+                library_path: Some(library.to_string_lossy().into_owned()),
+                ..DesktopSettings::default()
+            },
+        )
+        .expect("settings");
+        let copied = import_save(&conn, outside.join("sdimg_SLOT").to_str().expect("path")).expect("import");
+        let root = library.canonicalize().expect("library");
+        assert!(Path::new(&copied).starts_with(&root));
+        assert_eq!(fs::read(&copied).expect("read"), b"image");
+        let again = import_save(&conn, &copied).expect("already in library");
+        assert_eq!(again, copied);
+        let _ = fs::remove_dir_all(library);
+        let _ = fs::remove_dir_all(outside);
     }
 }

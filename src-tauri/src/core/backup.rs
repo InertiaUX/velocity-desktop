@@ -1,17 +1,24 @@
-//! Desktop backup-all job for a paired PlayStation over Data Transfer.
+//! Desktop download job for a paired PlayStation over Data Transfer.
+//!
+//! The console stays connected after the catalogue arrives. The user chooses
+//! which saves to copy, and can copy another batch before finishing.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use serde::Serialize;
 
 use super::consoles;
 use super::db;
-use super::dt_download::{self, DownloadProgress, DownloadTarget, backup_stamp};
+use super::dt_download::{
+    self, DownloadPick, DownloadProgress, DownloadTarget, SaveChoice, backup_stamp,
+};
 use super::pairing;
 use super::paths::path_to_string;
 use super::settings;
@@ -32,6 +39,17 @@ pub struct BackupStatus {
     pub error: Option<String>,
     pub done: bool,
     pub generation: u64,
+    /// True while the console session is open and waiting for a selection.
+    pub awaiting_selection: bool,
+    pub choices: Vec<SaveChoice>,
+    /// True until the user says they are at the PS5 for the power button.
+    pub awaiting_ready: bool,
+    /// Unix millis when the power-button window ends. Empty when it is not open.
+    pub power_deadline_unix_ms: Option<u64>,
+    /// Length of that window, in milliseconds.
+    pub power_window_ms: u64,
+    /// True while the console is building the save list.
+    pub preparing: bool,
 }
 
 impl Default for BackupStatus {
@@ -49,6 +67,12 @@ impl Default for BackupStatus {
             error: None,
             done: false,
             generation: 0,
+            awaiting_selection: false,
+            choices: Vec::new(),
+            awaiting_ready: false,
+            power_deadline_unix_ms: None,
+            power_window_ms: 0,
+            preparing: false,
         }
     }
 }
@@ -58,6 +82,10 @@ struct BackupSession {
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
     generation: u64,
+    pick_tx: Sender<DownloadPick>,
+    pick_rx: Mutex<Receiver<DownloadPick>>,
+    ready_tx: Sender<()>,
+    ready_rx: Mutex<Receiver<()>>,
 }
 
 pub struct BackupRuntime {
@@ -110,6 +138,8 @@ impl BackupRuntime {
         let db_path = conn.path().map(PathBuf::from);
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (pick_tx, pick_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
         let session = Arc::new(BackupSession {
             generation,
             stop: AtomicBool::new(false),
@@ -117,7 +147,7 @@ impl BackupRuntime {
                 active: true,
                 console_id: Some(console.id.clone()),
                 console_name: Some(console.name.clone()),
-                phase: "Starting backup…".into(),
+                phase: "Starting download…".into(),
                 current_entry_id: None,
                 completed_entries: 0,
                 total_entries: 0,
@@ -126,8 +156,18 @@ impl BackupRuntime {
                 error: None,
                 done: false,
                 generation,
+                awaiting_selection: false,
+                choices: Vec::new(),
+                awaiting_ready: false,
+                power_deadline_unix_ms: None,
+                power_window_ms: 0,
+                preparing: false,
             }),
             thread: Mutex::new(None),
+            pick_tx,
+            pick_rx: Mutex::new(pick_rx),
+            ready_tx,
+            ready_rx: Mutex::new(ready_rx),
         });
 
         let worker = Arc::clone(&session);
@@ -156,6 +196,7 @@ impl BackupRuntime {
             );
             match result {
                 Ok(manifest) => {
+                    let count = manifest.entry_ids.len();
                     let bytes: u64 = manifest
                         .entries
                         .iter()
@@ -164,19 +205,31 @@ impl BackupRuntime {
                     set_status(&worker, |status| {
                         status.active = false;
                         status.done = true;
-                        status.total_entries = manifest.entry_ids.len() as u32;
+                        status.awaiting_selection = false;
+                        status.awaiting_ready = false;
+                        status.power_deadline_unix_ms = None;
+                        status.power_window_ms = 0;
+                        status.preparing = false;
+                        status.total_entries = count as u32;
                         status.completed_entries = status.total_entries;
                         status.bytes_written = bytes;
-                        status.phase = format!(
-                            "Backup finished. {} save(s) written.",
-                            manifest.entry_ids.len()
-                        );
+                        if count == 0 {
+                            status.output_dir = None;
+                            status.phase = "Download closed. No saves were copied.".into();
+                        } else {
+                            status.phase = format!("Download finished. {count} save(s) copied.");
+                        }
                     });
                 }
                 Err(err) => {
                     set_status(&worker, |status| {
                         status.active = false;
                         status.done = true;
+                        status.awaiting_selection = false;
+                        status.awaiting_ready = false;
+                        status.power_deadline_unix_ms = None;
+                        status.power_window_ms = 0;
+                        status.preparing = false;
                         status.error = Some(err.clone());
                         status.phase = if err == "Backup cancelled." {
                             "Backup cancelled.".into()
@@ -195,6 +248,82 @@ impl BackupRuntime {
             .map_err(|_| CoreError::Lock)?;
         *self.session.lock().map_err(|_| CoreError::Lock)? = Some(session);
         Ok(status)
+    }
+
+    /// Copy the chosen catalogue ids on the open download session.
+    pub fn choose(
+        &self,
+        generation: u64,
+        entry_ids: Vec<u32>,
+    ) -> Result<BackupStatus, CoreError> {
+        if entry_ids.is_empty() {
+            return Err(CoreError::InvalidConsole(
+                "Select at least one save.".into(),
+            ));
+        }
+        self.submit_pick(generation, DownloadPick::Entries(entry_ids))
+    }
+
+    /// Disconnect the console without copying another save.
+    pub fn finish(&self, generation: u64) -> Result<BackupStatus, CoreError> {
+        self.submit_pick(generation, DownloadPick::Close)
+    }
+
+    /// The user is at the PS5 and can press the power button.
+    pub fn confirm_ready(&self, generation: u64) -> Result<BackupStatus, CoreError> {
+        let guard = self.session.lock().map_err(|_| CoreError::Lock)?;
+        let session = guard.as_ref().ok_or_else(|| {
+            CoreError::InvalidConsole("That download is no longer running.".into())
+        })?;
+        if session.generation != generation {
+            return Err(CoreError::InvalidConsole(
+                "That download is no longer running.".into(),
+            ));
+        }
+        {
+            let status = session.status.lock().map_err(|_| CoreError::Lock)?;
+            if !status.awaiting_ready {
+                return Err(CoreError::InvalidConsole(
+                    "Velocity is not waiting for you to get ready.".into(),
+                ));
+            }
+        }
+        session.ready_tx.send(()).map_err(|_| {
+            CoreError::InvalidConsole("That download is no longer running.".into())
+        })?;
+        session
+            .status
+            .lock()
+            .map(|status| status.clone())
+            .map_err(|_| CoreError::Lock)
+    }
+
+    fn submit_pick(&self, generation: u64, pick: DownloadPick) -> Result<BackupStatus, CoreError> {
+        let guard = self.session.lock().map_err(|_| CoreError::Lock)?;
+        let session = guard.as_ref().ok_or_else(|| {
+            CoreError::InvalidConsole("That download is no longer running.".into())
+        })?;
+        if session.generation != generation {
+            return Err(CoreError::InvalidConsole(
+                "That download is no longer running.".into(),
+            ));
+        }
+        {
+            let status = session.status.lock().map_err(|_| CoreError::Lock)?;
+            if !status.awaiting_selection {
+                return Err(CoreError::InvalidConsole(
+                    "Velocity is not waiting for a save selection.".into(),
+                ));
+            }
+        }
+        session.pick_tx.send(pick).map_err(|_| {
+            CoreError::InvalidConsole("That download is no longer running.".into())
+        })?;
+        session
+            .status
+            .lock()
+            .map(|status| status.clone())
+            .map_err(|_| CoreError::Lock)
     }
 
     pub fn status(&self) -> Result<BackupStatus, CoreError> {
@@ -264,11 +393,109 @@ impl DownloadProgress for SessionProgress {
 
     fn entry(&mut self, entry_id: u32, index: usize, total: usize) {
         set_status(&self.session, |status| {
+            status.awaiting_selection = false;
             status.current_entry_id = Some(entry_id);
             status.completed_entries = index.saturating_sub(1) as u32;
             status.total_entries = total as u32;
-            status.phase = format!("Downloading save {entry_id} ({index} of {total})");
         });
+    }
+
+    fn confirm_ready(&mut self) -> Result<(), String> {
+        set_status(&self.session, |status| {
+            status.awaiting_ready = true;
+            status.power_deadline_unix_ms = None;
+            status.power_window_ms = 0;
+            status.phase = "Stand at the PS5, then choose I'm ready.".into();
+        });
+        let rx = self
+            .session
+            .ready_rx
+            .lock()
+            .map_err(|_| "Desktop core database is busy.".to_string())?;
+        loop {
+            if self.session.stop.load(Ordering::SeqCst) {
+                return Err("Backup cancelled.".into());
+            }
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(()) => {
+                    set_status(&self.session, |status| {
+                        status.awaiting_ready = false;
+                    });
+                    return Ok(());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Backup cancelled.".into());
+                }
+            }
+        }
+    }
+
+    fn begin_power_window(&mut self, window: Duration) {
+        let window_ms = u64::try_from(window.as_millis()).unwrap_or(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let deadline = u64::try_from(now_ms).unwrap_or(0).saturating_add(window_ms);
+        set_status(&self.session, |status| {
+            status.awaiting_ready = false;
+            status.power_window_ms = window_ms;
+            status.power_deadline_unix_ms = Some(deadline);
+            status.phase = "Press the power button until the PS5 beeps, then let go.".into();
+        });
+    }
+
+    fn end_power_window(&mut self) {
+        set_status(&self.session, |status| {
+            status.power_deadline_unix_ms = None;
+            status.power_window_ms = 0;
+        });
+    }
+
+    fn begin_prepare(&mut self) {
+        set_status(&self.session, |status| {
+            status.preparing = true;
+            status.awaiting_ready = false;
+            status.power_deadline_unix_ms = None;
+            status.power_window_ms = 0;
+            status.phase = "Preparing to transfer".into();
+        });
+    }
+
+    fn choose(&mut self, choices: &[SaveChoice]) -> Result<DownloadPick, String> {
+        set_status(&self.session, |status| {
+            status.preparing = false;
+            status.awaiting_selection = true;
+            status.choices = choices.to_vec();
+            status.phase = if choices.is_empty() {
+                "This console has no saves to copy. Finish to close the session.".into()
+            } else {
+                "Choose the saves to copy. The console stays connected until you finish.".into()
+            };
+        });
+        let rx = self
+            .session
+            .pick_rx
+            .lock()
+            .map_err(|_| "Desktop core database is busy.".to_string())?;
+        loop {
+            if self.session.stop.load(Ordering::SeqCst) {
+                return Err("Backup cancelled.".into());
+            }
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(pick) => {
+                    set_status(&self.session, |status| {
+                        status.awaiting_selection = false;
+                    });
+                    return Ok(pick);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Backup cancelled.".into());
+                }
+            }
+        }
     }
 }
 
