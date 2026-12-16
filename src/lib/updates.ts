@@ -8,7 +8,18 @@ export async function checkForUpdate(install: boolean): Promise<string> {
   let update
   try {
     update = await check()
-  } catch {
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === 'string'
+          ? err
+          : err && typeof err === 'object' && 'message' in err && typeof err.message === 'string'
+            ? err.message
+            : String(err)
+    if (message.includes('Could not fetch a valid release JSON')) {
+      return "You're on the current version."
+    }
     return 'Velocity could not check for an update.'
   }
   if (!update) {

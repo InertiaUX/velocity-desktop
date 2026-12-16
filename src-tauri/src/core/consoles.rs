@@ -252,6 +252,32 @@ pub fn refresh_registered(conn: &Connection) -> Result<Vec<ConsoleRecord>, CoreE
     list(conn)
 }
 
+pub fn rename(conn: &Connection, id: &str, name: &str) -> Result<ConsoleRecord, CoreError> {
+    let name = clean_name(name)?;
+    let changed = conn.execute(
+        "UPDATE consoles SET name = ?2, name_custom = 1 WHERE id = ?1",
+        rusqlite::params![id, name],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::InvalidConsole(
+            "That console is not in the local registry.".into(),
+        ));
+    }
+    get(conn, id)?.ok_or_else(|| {
+        CoreError::InvalidConsole("That console is not in the local registry.".into())
+    })
+}
+
+pub fn clean_name(name: &str) -> Result<String, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(CoreError::InvalidConsole(
+            "Enter a name for this console.".into(),
+        ));
+    }
+    Ok(trimmed.chars().take(32).collect())
+}
+
 pub fn forget(conn: &Connection, id: &str) -> Result<(), CoreError> {
     let changed = conn.execute("DELETE FROM consoles WHERE id = ?1", [id])?;
     if changed == 0 {
@@ -306,7 +332,7 @@ pub fn apply_playstation(
             UPDATE consoles
             SET address = ?2,
                 port = ?3,
-                name = ?4,
+                name = CASE WHEN name_custom = 1 THEN name ELSE ?4 END,
                 source = CASE WHEN ?5 = 'manual' THEN 'manual' ELSE source END,
                 kind = 'playstation',
                 environment = 'stock-ps5',
@@ -689,7 +715,7 @@ fn apply_probe_ok(
         "
         UPDATE consoles
         SET engine_ok = 1,
-            name = ?2,
+            name = CASE WHEN name_custom = 1 THEN name ELSE ?2 END,
             environment = ?3,
             manager_version = ?4,
             adapter = ?5,
@@ -808,6 +834,18 @@ mod tests {
         assert_eq!(visible[0].manager_port, Some(8888));
         assert_eq!(count(&conn).expect("count"), 1);
         assert_eq!(list_all(&conn).expect("all").len(), 2);
+    }
+
+    #[test]
+    fn a_renamed_console_keeps_its_name_on_the_next_search() {
+        let conn = memory();
+        let id = apply_playstation(&conn, &sighting(), "ddp").expect("save");
+        let renamed = rename(&conn, &id, "Den").expect("rename");
+        assert_eq!(renamed.name, "Den");
+        apply_playstation(&conn, &sighting(), "ddp").expect("search again");
+        let again = get(&conn, &id).expect("load").expect("row");
+        assert_eq!(again.name, "Den");
+        assert!(clean_name("  ").is_err());
     }
 
     #[test]

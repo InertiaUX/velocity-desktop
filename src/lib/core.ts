@@ -42,6 +42,10 @@ export async function listLibrary(): Promise<LibrarySave[]> {
   return invoke<LibrarySave[]>('list_library')
 }
 
+export async function importLibrarySave(path: string): Promise<string> {
+  return invoke<string>('import_library_save', { path })
+}
+
 export async function listConsoles(): Promise<ConsoleRecord[]> {
   return invoke<ConsoleRecord[]>('list_consoles')
 }
@@ -111,6 +115,10 @@ export async function linkConsole(
   })
 }
 
+export async function renameConsole(id: string, name: string): Promise<ConsoleRecord> {
+  return invoke<ConsoleRecord>('rename_console', { id, name })
+}
+
 export async function unpairConsole(id: string): Promise<ConsoleRecord> {
   return invoke<ConsoleRecord>('unpair_console', { id })
 }
@@ -137,6 +145,21 @@ export async function backupStatus(): Promise<BackupStatus> {
 
 export async function cancelBackup(generation?: number): Promise<BackupStatus> {
   return invoke<BackupStatus>('cancel_backup', { generation })
+}
+
+export async function chooseBackupSaves(
+  generation: number,
+  entryIds: number[],
+): Promise<BackupStatus> {
+  return invoke<BackupStatus>('choose_console_backup', { generation, entryIds })
+}
+
+export async function finishBackup(generation: number): Promise<BackupStatus> {
+  return invoke<BackupStatus>('finish_console_backup', { generation })
+}
+
+export async function confirmBackupReady(generation: number): Promise<BackupStatus> {
+  return invoke<BackupStatus>('confirm_console_backup', { generation })
 }
 
 export async function listBackupRuns(): Promise<BackupRun[]> {
@@ -180,8 +203,8 @@ export async function cancelSaveJob(id: number): Promise<void> {
   return invoke('cancel_save_job', { id })
 }
 
-export async function saveJobResult(id: number, beside: string): Promise<string> {
-  return invoke<string>('save_job_result', { id, beside })
+export async function saveJobResult(id: number, dest: string): Promise<string> {
+  return invoke<string>('save_job_result', { id, dest })
 }
 
 export async function openConsoleDashboard(
@@ -195,6 +218,15 @@ export async function pickFolder(title: string): Promise<string | null> {
   const selected = await open({
     title,
     directory: true,
+    multiple: false,
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
+export async function pickFile(title: string): Promise<string | null> {
+  const selected = await open({
+    title,
+    directory: false,
     multiple: false,
   })
   return typeof selected === 'string' ? selected : null

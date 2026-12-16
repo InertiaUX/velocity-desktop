@@ -10,7 +10,7 @@ const workspaceNav = [
   { to: '/consoles', label: 'Consoles' },
   { to: '/accounts', label: 'Accounts' },
   { to: '/library', label: 'Save Library' },
-  { to: '/backups', label: 'Backups' },
+  { to: '/transfer', label: 'Data Transfer' },
 ]
 
 const appNav = [

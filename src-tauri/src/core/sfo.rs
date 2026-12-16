@@ -88,6 +88,128 @@ pub fn parse_embedded(bytes: &[u8]) -> Option<SfoDocument> {
     None
 }
 
+/// Write a 16-character account id into an open PARAM.SFO.
+///
+/// The field is 8 little-endian bytes. The hex string is stored reversed by
+/// byte, which is how a PlayStation save records ACCOUNT_ID.
+pub fn patch_account_id(bytes: &mut [u8], account_id: &str) -> Result<(), String> {
+    let raw = account_bytes(account_id)?;
+    let field = find_field(bytes, "ACCOUNT_ID")?;
+    if field.format == 0x0004 && field.capacity >= 8 {
+        bytes[field.data..field.data + field.capacity].fill(0);
+        bytes[field.data..field.data + 8].copy_from_slice(&raw);
+        if field.data_len < 8 {
+            write_u32(bytes, field.index + 4, 8);
+        }
+        return Ok(());
+    }
+    patch_text_field(bytes, "ACCOUNT_ID", account_id)
+}
+
+pub fn patch_text(bytes: &mut [u8], key: &str, value: &str) -> Result<(), String> {
+    patch_text_field(bytes, key, value)
+}
+
+struct Field {
+    index: usize,
+    format: u16,
+    data_len: usize,
+    capacity: usize,
+    data: usize,
+}
+
+fn find_field(bytes: &[u8], key: &str) -> Result<Field, String> {
+    if bytes.len() < 20 || &bytes[..4] != b"\x00PSF" {
+        return Err("PARAM.SFO is not a PlayStation save file.".into());
+    }
+    let key_table = read_u32(bytes, 8)? as usize;
+    let data_table = read_u32(bytes, 12)? as usize;
+    let entries = read_u32(bytes, 16)? as usize;
+    if entries > MAX_KEYS || 20 + entries * 16 > bytes.len() {
+        return Err("PARAM.SFO could not be read.".into());
+    }
+    for i in 0..entries {
+        let index = 20 + i * 16;
+        let key_rel = read_u16(bytes, index)? as usize;
+        let key_at = key_table.saturating_add(key_rel);
+        if key_at >= bytes.len() {
+            continue;
+        }
+        let found = read_cstr(&bytes[key_at..]).unwrap_or_default();
+        if found != key {
+            continue;
+        }
+        let data_len = read_u32(bytes, index + 4)? as usize;
+        let max_len = read_u32(bytes, index + 8)? as usize;
+        let data_rel = read_u32(bytes, index + 12)? as usize;
+        let capacity = max_len.max(data_len);
+        let data = data_table.saturating_add(data_rel);
+        if capacity == 0 || data.saturating_add(capacity) > bytes.len() {
+            return Err("PARAM.SFO could not be read.".into());
+        }
+        return Ok(Field {
+            index,
+            format: read_u16(bytes, index + 2)?,
+            data_len,
+            capacity,
+            data,
+        });
+    }
+    Err(format!("PARAM.SFO has no {key}."))
+}
+
+fn patch_text_field(bytes: &mut [u8], key: &str, value: &str) -> Result<(), String> {
+    let field = find_field(bytes, key)?;
+    if field.format != 0x0204 && field.format != 0x0004 {
+        return Err(format!("PARAM.SFO could not update {key}."));
+    }
+    let text = value.as_bytes();
+    if text.len() + 1 > field.capacity {
+        return Err(format!("{key} does not fit in this save."));
+    }
+    bytes[field.data..field.data + field.capacity].fill(0);
+    bytes[field.data..field.data + text.len()].copy_from_slice(text);
+    if text.len() + 1 > field.data_len {
+        write_u32(bytes, field.index + 4, (text.len() + 1) as u32);
+    }
+    Ok(())
+}
+
+fn account_bytes(account_id: &str) -> Result<[u8; 8], String> {
+    let account_id = account_id.trim();
+    if account_id.len() != 16 || !account_id.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err("Enter the account ID for re-sign.".into());
+    }
+    let mut raw = [0u8; 8];
+    let chars: Vec<char> = account_id.chars().collect();
+    for i in 0..8 {
+        let hi = hex_nibble(chars[(7 - i) * 2])?;
+        let lo = hex_nibble(chars[(7 - i) * 2 + 1])?;
+        raw[i] = (hi << 4) | lo;
+    }
+    Ok(raw)
+}
+
+fn hex_nibble(ch: char) -> Result<u8, String> {
+    ch.to_digit(16)
+        .map(|value| value as u8)
+        .ok_or_else(|| "Enter the account ID for re-sign.".into())
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    rd32(bytes, offset).ok_or_else(|| "PARAM.SFO could not be read.".into())
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, String> {
+    rd16(bytes, offset).ok_or_else(|| "PARAM.SFO could not be read.".into())
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    if let Some(slot) = bytes.get_mut(offset..offset + 4) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
 pub fn looks_like_title_id(value: &str) -> bool {
     let value = value.trim();
     let prefix = value.get(..4).unwrap_or("");
@@ -193,6 +315,32 @@ mod tests {
         assert_eq!(doc.get("TITLE"), Some("Example Game"));
         assert!(looks_like_title_id("PPSA01547"));
         assert!(!looks_like_title_id("sd"));
+    }
+
+    #[test]
+    fn patches_an_account_id_as_eight_bytes() {
+        let mut bytes = sony_sfo("ACCOUNT_ID", &[0u8; 8], 0x0004);
+        patch_account_id(&mut bytes, "0123456789abcdef").expect("patch");
+        let field = find_field(&bytes, "ACCOUNT_ID").expect("field");
+        assert_eq!(&bytes[field.data..field.data + 8], &[0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]);
+    }
+
+    fn sony_sfo(key: &str, value: &[u8], format: u16) -> Vec<u8> {
+        let mut keys = key.as_bytes().to_vec();
+        keys.push(0);
+        let key_off = 20 + 16;
+        let data_off = key_off + keys.len();
+        let mut out = vec![0u8; data_off + value.len()];
+        out[..4].copy_from_slice(b"\x00PSF");
+        out[8..12].copy_from_slice(&(key_off as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(data_off as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&1u32.to_le_bytes());
+        out[22..24].copy_from_slice(&format.to_le_bytes());
+        out[24..28].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        out[28..32].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        out[key_off..key_off + keys.len()].copy_from_slice(&keys);
+        out[data_off..].copy_from_slice(value);
+        out
     }
 
     #[test]

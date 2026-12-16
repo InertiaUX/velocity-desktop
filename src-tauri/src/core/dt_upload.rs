@@ -26,7 +26,6 @@ use super::pairing_dt::{
 use super::playstation::DDP_PORT_TRANSFER;
 use crate::error::CoreError;
 
-pub const RESTORE_HOST_NAME: &str = "Velocity";
 const SERVE_WAIT: Duration = Duration::from_secs(15 * 60);
 const IO_SLICE: Duration = Duration::from_millis(200);
 const CHUNK: usize = 0x0020_0000;
@@ -50,6 +49,7 @@ pub struct UploadTarget {
     pub host_id: String,
     pub firmware: String,
     pub backup_dir: PathBuf,
+    pub host_name: String,
 }
 
 pub trait UploadProgress: Send {
@@ -192,8 +192,11 @@ pub fn serve_upload(
         progress.phase("Restore finished. The PlayStation closed the transfer.");
         return Ok(());
     }
+    let host_name = target.host_name.clone();
     Err(last_error.unwrap_or_else(|| {
-        "The PlayStation did not finish Data Transfer. Select Velocity on the console and keep this window open.".into()
+        format!(
+            "The PlayStation did not finish Data Transfer. Select {host_name} on the console and keep this window open."
+        )
     }))
 }
 
@@ -207,7 +210,7 @@ fn answer_search(socket: &UdpSocket, target: &UploadTarget) {
                 &target.host_id,
                 &target.firmware,
                 COMMAND_PORT,
-                RESTORE_HOST_NAME,
+                &target.host_name,
             ) {
                 let _ = socket.send_to(&reply, from);
             }

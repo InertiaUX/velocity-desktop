@@ -5,10 +5,12 @@ import {
   restoreStatus,
   startConsoleRestore,
 } from '../lib/core'
+import { PathLink } from './PathLink'
 import type { BackupRun, ConsoleRecord, RestoreStatus } from '../lib/types'
 
 type RestoreWizardProps = {
   console: ConsoleRecord
+  computerName: string
   runtime: boolean
   initialPath?: string | null
   onClose: () => void
@@ -24,6 +26,7 @@ function commandFailure(err: unknown): string {
 
 export function RestoreWizard({
   console,
+  computerName,
   runtime,
   initialPath,
   onClose,
@@ -145,13 +148,13 @@ export function RestoreWizard({
         aria-labelledby="restore-wizard-title"
         onClick={(event) => event.stopPropagation()}
       >
-        <p className="modal-step">Data Transfer restore</p>
-        <h2 id="restore-wizard-title">Restore saves</h2>
+        <p className="modal-step">Upload</p>
+        <h2 id="restore-wizard-title">Upload saves</h2>
         <p className="muted">
           If {console.name} already has these saves, delete them on the console
           first. Then open Settings, System, System Software, Data Transfer, and
-          select Velocity. Keep this window open. Velocity sends the backup. The
-          console does not need a payload.
+          select {computerName}. Keep this window open. This computer sends the
+          backup. The console does not need a payload.
         </p>
         {!started ? (
           <div className="pair-panel">
@@ -201,7 +204,11 @@ export function RestoreWizard({
                 Result
               </li>
             </ul>
-            {status?.backupPath ? <p className="path">{status.backupPath}</p> : null}
+            {status?.backupPath ? (
+              <p className="path">
+                <PathLink path={status.backupPath} />
+              </p>
+            ) : null}
           </div>
         )}
         {error ? <p className="error">{error}</p> : null}
@@ -213,7 +220,7 @@ export function RestoreWizard({
               disabled={!runtime || !picked}
               onClick={() => setStarted(true)}
             >
-              Start restore
+              Start upload
             </button>
           ) : null}
           <button className="btn" type="button" onClick={onClose}>

@@ -1,5 +1,6 @@
 import { FormEvent, useState } from 'react'
 import { Loading } from '../components/Loading'
+import { PathLink } from '../components/PathLink'
 import { pickFolder } from '../lib/core'
 import { reportIssue } from '../lib/support'
 import { checkForUpdate } from '../lib/updates'
@@ -71,7 +72,13 @@ export function SettingsPage() {
       {error ? <p className="error">{error}</p> : null}
       <section className="panel">
         <h2>Library folder</h2>
-        <p className="path">{status?.settings.libraryPath ?? 'Not chosen yet'}</p>
+        <p className="path">
+          {status?.settings.libraryPath ? (
+            <PathLink path={status.settings.libraryPath} />
+          ) : (
+            'Not chosen yet'
+          )}
+        </p>
         <button
           className="btn"
           type="button"
@@ -83,7 +90,13 @@ export function SettingsPage() {
       </section>
       <section className="panel">
         <h2>Backup folder</h2>
-        <p className="path">{status?.settings.backupPath ?? 'Not chosen yet'}</p>
+        <p className="path">
+          {status?.settings.backupPath ? (
+            <PathLink path={status.settings.backupPath} />
+          ) : (
+            'Not chosen yet'
+          )}
+        </p>
         <button
           className="btn"
           type="button"
@@ -181,11 +194,15 @@ export function SettingsPage() {
         <dl className="meta-list">
           <div>
             <dt>App data</dt>
-            <dd>{status?.dataDir ?? 'Unavailable'}</dd>
+            <dd>
+              {status?.dataDir ? <PathLink path={status.dataDir} /> : 'Unavailable'}
+            </dd>
           </div>
           <div>
             <dt>Database</dt>
-            <dd>{status?.dbPath ?? 'Unavailable'}</dd>
+            <dd>
+              {status?.dbPath ? <PathLink path={status.dbPath} /> : 'Unavailable'}
+            </dd>
           </div>
           <div>
             <dt>Version</dt>

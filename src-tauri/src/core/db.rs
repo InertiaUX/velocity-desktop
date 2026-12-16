@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use crate::error::CoreError;
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 pub fn open(path: &Path) -> Result<Connection, CoreError> {
     let conn = Connection::open(path)?;
@@ -157,6 +157,16 @@ pub fn migrate(conn: &Connection) -> Result<(), CoreError> {
             BEGIN;
             ALTER TABLE save_jobs ADD COLUMN output_path TEXT;
             PRAGMA user_version = 8;
+            COMMIT;
+            ",
+        )?;
+    }
+    if version < 9 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            ALTER TABLE consoles ADD COLUMN name_custom INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version = 9;
             COMMIT;
             ",
         )?;

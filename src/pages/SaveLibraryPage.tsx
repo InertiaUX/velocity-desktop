@@ -1,20 +1,30 @@
 import { useEffect, useMemo, useState } from 'react'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { EmptyState } from '../components/EmptyState'
 import { GameSavesModal } from '../components/GameSavesModal'
 import { Loading } from '../components/Loading'
-import { listLibrary, pickFolder } from '../lib/core'
-import { groupByGame, isUnknownGame } from '../lib/library'
+import { PathLink } from '../components/PathLink'
+import { importLibrarySave, listLibrary, pickFile, pickFolder } from '../lib/core'
+import { groupByGame, isUnknownGame, UNKNOWN_GAME_KEY } from '../lib/library'
 import type { LibrarySave } from '../lib/types'
 import { useDesktop } from '../state/context'
+
+function sameSavePath(left: string, right: string) {
+  const clean = (value: string) => value.replace(/\/+$/, '').replace(/^\/private/, '')
+  return clean(left) === clean(right)
+}
 
 export function SaveLibraryPage() {
   const { runtime, status, saveSettings } = useDesktop()
   const libraryPath = status?.settings.libraryPath
+  const backupPath = status?.settings.backupPath
   const [saves, setSaves] = useState<LibrarySave[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selectedGame, setSelectedGame] = useState<string | null>(null)
   const [loading, setLoading] = useState(runtime)
+  const [added, setAdded] = useState(0)
+  const [dropping, setDropping] = useState(false)
   const queryKey = `${runtime}:${libraryPath ?? ''}`
   const [seenQuery, setSeenQuery] = useState(queryKey)
   if (seenQuery !== queryKey) {
@@ -50,7 +60,40 @@ export function SaveLibraryPage() {
     return () => {
       cancelled = true
     }
-  }, [runtime, libraryPath, status?.consoleCount])
+  }, [runtime, libraryPath, status?.consoleCount, added])
+
+  useEffect(() => {
+    if (!runtime) {
+      return
+    }
+    let unlisten: (() => void) | null = null
+    let cancelled = false
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === 'enter' || event.payload.type === 'over') {
+          setDropping(true)
+          return
+        }
+        if (event.payload.type === 'leave') {
+          setDropping(false)
+          return
+        }
+        setDropping(false)
+        void addSaves(event.payload.paths)
+      })
+      .then((stop) => {
+        if (cancelled) {
+          stop()
+          return
+        }
+        unlisten = stop
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [runtime])
 
   async function chooseFolder() {
     if (!runtime || !status) {
@@ -74,6 +117,52 @@ export function SaveLibraryPage() {
     }
   }
 
+  async function useBackupFolder() {
+    if (!runtime || !status || !backupPath) {
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      await saveSettings({
+        libraryPath: backupPath,
+        backupPath,
+      })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function addSaves(paths: string[]) {
+    if (!runtime || paths.length === 0) {
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      let opened: string | null = null
+      for (const path of paths) {
+        opened = await importLibrarySave(path)
+      }
+      const next = await listLibrary()
+      setSaves(next)
+      setAdded((count) => count + 1)
+      if (opened) {
+        const match = next.find((save) => sameSavePath(save.path, opened))
+        if (match) {
+          const titleId = match.titleId?.trim()
+          setSelectedGame(titleId ? titleId.toLowerCase() : UNKNOWN_GAME_KEY)
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="stack">
       <header className="page-header">
@@ -88,19 +177,72 @@ export function SaveLibraryPage() {
       <section className="panel">
         <h2>Library folder</h2>
         <p className="path">
-          {libraryPath
-            ? libraryPath
-            : 'No library folder chosen yet. Pick a folder that already holds your saves.'}
+          {libraryPath ? (
+            <PathLink path={libraryPath} />
+          ) : (
+            'No library folder chosen yet. Pick a folder that already holds your saves.'
+          )}
         </p>
-        <button
-          className="btn"
-          type="button"
-          disabled={!runtime || busy}
-          onClick={() => void chooseFolder()}
-        >
-          {busy ? 'Choosing…' : libraryPath ? 'Change library folder' : 'Choose library folder'}
-        </button>
+        <div className="btn-row">
+          <button
+            className="btn"
+            type="button"
+            disabled={!runtime || busy}
+            onClick={() => void chooseFolder()}
+          >
+            {busy ? 'Choosing…' : libraryPath ? 'Change library folder' : 'Choose library folder'}
+          </button>
+          {backupPath && backupPath !== libraryPath ? (
+            <button
+              className="btn"
+              type="button"
+              disabled={!runtime || busy}
+              onClick={() => void useBackupFolder()}
+            >
+              Use backup folder
+            </button>
+          ) : null}
+        </div>
       </section>
+      {libraryPath ? (
+        <section className={dropping ? 'panel drop-tile is-dropping' : 'panel drop-tile'}>
+          <h2>Add a save</h2>
+          <p className="muted">
+            Drop a save here, or choose a file or folder. Velocity copies it into
+            the library folder.
+          </p>
+          <div className="btn-row">
+            <button
+              className="btn"
+              type="button"
+              disabled={!runtime || busy}
+              onClick={() => {
+                void pickFile('Choose a save').then((path) => {
+                  if (path) {
+                    void addSaves([path])
+                  }
+                })
+              }}
+            >
+              Choose a file
+            </button>
+            <button
+              className="btn"
+              type="button"
+              disabled={!runtime || busy}
+              onClick={() => {
+                void pickFolder('Choose a save folder').then((path) => {
+                  if (path) {
+                    void addSaves([path])
+                  }
+                })
+              }}
+            >
+              Choose a folder
+            </button>
+          </div>
+        </section>
+      ) : null}
       {loading ? <Loading label="Looking through the library." /> : null}
       {!loading && games.length === 0 ? (
         <EmptyState

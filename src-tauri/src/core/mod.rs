@@ -36,6 +36,8 @@ pub struct CoreState {
     pub backup: backup::BackupRuntime,
     pub restore: restore::RestoreRuntime,
     pub save_jobs: save_jobs::SaveJobRuntime,
+    /// Last save count from a library listing. Status reads this and does not scan the folder.
+    pub library_count: Mutex<u32>,
 }
 
 impl CoreState {
@@ -54,6 +56,7 @@ impl CoreState {
             backup: backup::BackupRuntime::new(),
             restore: restore::RestoreRuntime::new(),
             save_jobs,
+            library_count: Mutex::new(0),
         })
     }
 }

@@ -57,12 +57,36 @@ pub fn list_activity(
 #[tauri::command]
 pub async fn list_library(state: State<'_, CoreState>) -> Result<Vec<LibrarySave>, String> {
     let db_path = state.paths.db_path.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let saves = tauri::async_runtime::spawn_blocking(move || {
         let conn = db::open(&db_path).map_err(String::from)?;
         library::list(&conn).map_err(String::from)
     })
     .await
-    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())??;
+    if let Ok(mut count) = state.library_count.lock() {
+        *count = saves.len() as u32;
+    }
+    Ok(saves)
+}
+
+#[tauri::command]
+pub async fn import_library_save(state: State<'_, CoreState>, path: String) -> Result<String, String> {
+    let db_path = state.paths.db_path.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        let copied = library::import_save(&conn, &path).map_err(String::from)?;
+        let already = std::path::Path::new(&path)
+            .canonicalize()
+            .ok()
+            .is_some_and(|source| source == std::path::Path::new(&copied));
+        if !already {
+            activity::record(&conn, "library", "Added a save to the library.").map_err(String::from)?;
+        }
+        Ok::<String, String>(copied)
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -125,6 +149,18 @@ pub async fn refresh_consoles(state: State<'_, CoreState>) -> Result<Vec<Console
 pub fn probe_console(state: State<'_, CoreState>, id: String) -> Result<ConsoleRecord, String> {
     let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
     consoles::probe_id(&conn, &id).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn rename_console(
+    state: State<'_, CoreState>,
+    id: String,
+    name: String,
+) -> Result<ConsoleRecord, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+    let saved = consoles::rename(&conn, &id, &name).map_err(String::from)?;
+    activity::record(&conn, "consoles", "Renamed a console.").map_err(String::from)?;
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -392,6 +428,34 @@ pub fn cancel_backup(
 }
 
 #[tauri::command]
+pub fn choose_console_backup(
+    state: State<'_, CoreState>,
+    generation: u64,
+    entry_ids: Vec<u32>,
+) -> Result<BackupStatus, String> {
+    state
+        .backup
+        .choose(generation, entry_ids)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn finish_console_backup(
+    state: State<'_, CoreState>,
+    generation: u64,
+) -> Result<BackupStatus, String> {
+    state.backup.finish(generation).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn confirm_console_backup(
+    state: State<'_, CoreState>,
+    generation: u64,
+) -> Result<BackupStatus, String> {
+    state.backup.confirm_ready(generation).map_err(Into::into)
+}
+
+#[tauri::command]
 pub fn list_backup_runs(state: State<'_, CoreState>) -> Result<Vec<BackupRun>, String> {
     let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
     backup::list_backup_runs(&conn).map_err(Into::into)
@@ -437,7 +501,7 @@ pub fn cancel_restore(
 }
 
 #[tauri::command]
-pub fn start_save_job(
+pub async fn start_save_job(
     state: State<'_, CoreState>,
     request: SaveJobRequest,
 ) -> Result<SaveJob, String> {
@@ -480,10 +544,10 @@ pub fn cancel_save_job(state: State<'_, CoreState>, id: i64) -> Result<(), Strin
 pub fn save_job_result(
     state: State<'_, CoreState>,
     id: i64,
-    beside: String,
+    dest: String,
 ) -> Result<String, String> {
     let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
-    save_jobs::place_output(&conn, id, &beside)
+    save_jobs::save_output_to(&conn, id, &dest)
 }
 
 #[derive(serde::Serialize)]

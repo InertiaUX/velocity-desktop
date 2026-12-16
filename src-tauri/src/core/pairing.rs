@@ -212,6 +212,7 @@ impl PairingRuntime {
         let command_port = command.local_addr()?.port();
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let host_name = super::settings::pairing_host_name(conn)?;
         let session = Arc::new(PairingSession {
             discovery_port,
             command_port,
@@ -227,7 +228,7 @@ impl PairingRuntime {
                 api_ready: false,
                 paired: false,
                 message: format!(
-                    "Waiting for {} to find Velocity Pairing on this computer.",
+                    "Waiting for {} to find {host_name} on this computer.",
                     console.name
                 ),
                 error: None,
@@ -238,6 +239,7 @@ impl PairingRuntime {
         });
 
         let worker = Arc::clone(&session);
+        let listener_name = host_name.clone();
         let handle = thread::spawn(move || {
             run_listener(
                 worker,
@@ -250,6 +252,7 @@ impl PairingRuntime {
                 command_port,
                 wait,
                 key_source,
+                listener_name,
             );
         });
         *session.thread.lock().map_err(|_| CoreError::Lock)? = Some(handle);
@@ -299,19 +302,27 @@ fn run_listener(
     command_port: u16,
     wait: Duration,
     key_source: Option<Box<dyn KeySource>>,
+    host_name: String,
 ) {
     let deadline = Instant::now() + wait;
     while !session.stop.load(Ordering::SeqCst) && Instant::now() < deadline {
         if let Ok((packet, from)) = recv_udp(&discovery)
             && from.ip() == std::net::IpAddr::V4(ps5_ip)
-            && let Some(reply) =
-                discovery_reply(&packet, bind_ip, &host_id, &firmware, command_port)
+            && let Some(reply) = discovery_reply_named(
+                &packet,
+                bind_ip,
+                &host_id,
+                &firmware,
+                command_port,
+                &host_name,
+            )
         {
             let _ = discovery.send_to(&reply, from);
+            let shown = host_name.clone();
             set_status(&session, |status| {
                 status.search_seen = true;
                 status.message = format!(
-                    "The PS5 search reached this computer. Select {PAIRING_HOST_NAME} on the console."
+                    "The PS5 search reached this computer. Select {shown} on the console."
                 );
             });
         }

@@ -63,6 +63,72 @@ export function groupByGame(saves: LibrarySave[]): GameGroup[] {
   })
 }
 
+export type SaveSort =
+  | 'newest'
+  | 'oldest'
+  | 'name'
+  | 'name-desc'
+  | 'account'
+  | 'encrypted'
+  | 'decrypted'
+
+function byName(left: LibrarySave, right: LibrarySave): number {
+  return (left.saveName || 'Unnamed save').localeCompare(right.saveName || 'Unnamed save', undefined, {
+    sensitivity: 'base',
+  })
+}
+
+function accountKey(save: LibrarySave, accountName: (save: LibrarySave) => string | null): string {
+  const psn = accountName(save)?.trim().toLowerCase()
+  if (psn) {
+    return `0:${psn}`
+  }
+  const hex = save.accountId?.trim().toLowerCase()
+  if (hex) {
+    return `1:${hex}`
+  }
+  return '2:'
+}
+
+/** Order and narrow the saves shown for one game. */
+export function arrangeSaves(
+  saves: LibrarySave[],
+  sort: SaveSort,
+  accountName: (save: LibrarySave) => string | null,
+): LibrarySave[] {
+  const visible =
+    sort === 'encrypted'
+      ? saves.filter((save) => save.seal === 'encrypted')
+      : sort === 'decrypted'
+        ? saves.filter((save) => save.seal === 'decrypted')
+        : saves.slice()
+  const copy = visible.slice()
+  copy.sort((left, right) => {
+    if (sort === 'newest' || sort === 'oldest') {
+      if (left.createdAt == null && right.createdAt == null) {
+        return byName(left, right)
+      }
+      if (left.createdAt == null) {
+        return 1
+      }
+      if (right.createdAt == null) {
+        return -1
+      }
+      const delta = sort === 'newest' ? right.createdAt - left.createdAt : left.createdAt - right.createdAt
+      return delta || byName(left, right)
+    }
+    if (sort === 'name-desc') {
+      return byName(right, left)
+    }
+    if (sort === 'account') {
+      const accounts = accountKey(left, accountName).localeCompare(accountKey(right, accountName))
+      return accounts || byName(left, right)
+    }
+    return byName(left, right)
+  })
+  return copy
+}
+
 /** A readable label for where a save was found. */
 export function saveSourceLabel(save: LibrarySave): string {
   if (save.source === 'folder') {
