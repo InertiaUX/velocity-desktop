@@ -1,0 +1,29 @@
+{
+  "format": "velocity-module",
+  "version": 1,
+  "id": "community",
+  "name": "Community",
+  "moduleVersion": "0.1.0",
+  "minDesktop": "0.1.3",
+  "author": "InertiaUX",
+  "summary": "Experimental Community module for shared PlayStation saves on public GitHub Releases.",
+  "entry": "index.html",
+  "permissions": [
+    "panel",
+    "storage"
+  ],
+  "files": [
+    {
+      "path": "LICENSE",
+      "sha256": "48dae4b97abf558acf726e94294535e631e00d6c022a8154606a465151d2a241"
+    },
+    {
+      "path": "README.md",
+      "sha256": "7742fbedcd304decdc880b0facfe83712842c7dc794a4c188868fb5c298db76a"
+    },
+    {
+      "path": "index.html",
+      "sha256": "a749e3dbe772408d2258cd340d46f54d67070a5aadf206e05b53976c6baf382f"
+    }
+  ]
+}
