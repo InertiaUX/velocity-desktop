@@ -90,6 +90,7 @@ enum UploadNote {
     Phase(String),
     Entry(u32, usize, usize),
     Finished,
+    Failed(String),
 }
 
 pub fn bind_upload_ports() -> Result<UploadSockets, CoreError> {
@@ -141,9 +142,13 @@ pub fn serve_upload(
                 UploadNote::Phase(message) => progress.phase(&message),
                 UploadNote::Entry(id, index, count) => progress.entry(id, index, count),
                 UploadNote::Finished => finished = true,
+                UploadNote::Failed(err) => {
+                    last_error = Some(err.clone());
+                    progress.phase(&err);
+                }
             }
         }
-        if finished {
+        if finished || last_error.is_some() {
             break;
         }
         answer_search(&sockets.discovery, &target);
@@ -181,6 +186,10 @@ pub fn serve_upload(
             }
             UploadNote::Entry(id, index, count) => progress.entry(id, index, count),
             UploadNote::Finished => finished = true,
+            UploadNote::Failed(err) => {
+                last_error = Some(err.clone());
+                progress.phase(&err);
+            }
         }
     }
     let cancelled = stop.load(Ordering::SeqCst);
@@ -192,12 +201,13 @@ pub fn serve_upload(
         progress.phase("Restore finished. The PlayStation closed the transfer.");
         return Ok(());
     }
+    if let Some(err) = last_error {
+        return Err(err);
+    }
     let host_name = target.host_name.clone();
-    Err(last_error.unwrap_or_else(|| {
-        format!(
-            "The PlayStation did not finish Data Transfer. Select {host_name} on the console and keep this window open."
-        )
-    }))
+    Err(format!(
+        "The PlayStation did not finish Data Transfer. Select {host_name} on the console and keep this window open."
+    ))
 }
 
 fn answer_search(socket: &UdpSocket, target: &UploadTarget) {
@@ -255,11 +265,16 @@ fn accept_one(
         );
         if let Err(err) = result {
             let message = restore_text(err);
-            if message != "Restore cancelled." {
-                let _ = tx.send(UploadNote::Phase(
-                    "The PlayStation disconnected. Waiting for it to connect again.".into(),
-                ));
+            if message == "Restore cancelled." {
+                return;
             }
+            if is_fatal_restore_error(&message) {
+                let _ = tx.send(UploadNote::Failed(message));
+                return;
+            }
+            let _ = tx.send(UploadNote::Phase(format!(
+                "The PlayStation disconnected ({message}). Waiting for it to connect again."
+            )));
         }
     });
 }
@@ -396,12 +411,12 @@ fn send_entry(channel: &mut SourceChannel, entry: &UploadEntry, stop: &AtomicBoo
 fn load_catalogue(dir: &Path) -> Result<UploadCatalogue, String> {
     let root_path = dir.join("manifest.json");
     let root_bytes = std::fs::read(&root_path).map_err(|_| {
-        "That backup has no manifest. Run Backup all again before restoring.".to_string()
+        "This backup is incomplete (missing manifest.json). Use a finished Ready backup, or run Backup again and let it finish before uploading.".to_string()
     })?;
     let root: RootManifest = serde_json::from_slice(&root_bytes)
-        .map_err(|_| "That backup manifest could not be read.".to_string())?;
+        .map_err(|_| "That backup manifest could not be read. Run Backup again and let it finish.".to_string())?;
     let metadata = std::fs::read(dir.join("metadata.db")).map_err(|_| {
-        "That backup has no save catalogue. Run Backup all again before restoring.".to_string()
+        "This backup is incomplete (missing metadata.db save catalogue). Use a finished Ready backup, or run Backup again and let it finish before uploading.".to_string()
     })?;
     let root_dir = dir.canonicalize().map_err(|err| err.to_string())?;
     let mut entries = Vec::new();
@@ -605,6 +620,22 @@ fn restore_text(err: String) -> String {
     }
     err.replace("pairing handshake", "Data Transfer connection")
         .replace("pairing connection", "Data Transfer connection")
+}
+
+/// Errors that cannot be fixed by waiting for the console to reconnect.
+fn is_fatal_restore_error(message: &str) -> bool {
+    message.contains("A velocity-engine worker could not derive the pairing keys")
+        || message.contains("pairing job finished without session keys")
+        || message.contains("pairing job keys were not valid")
+        || message.contains("pairing API did not accept the pairing job")
+        || message.contains("pairing API pairing reply was not valid")
+        || message.contains("could not reach the pairing API")
+        || message.contains("could not read the pairing job")
+        || message.contains("could not get session keys yet")
+        || message.contains("pairing job")
+        || message.contains("key helper")
+        || message.contains("session keys")
+        || message.contains("Velocity API")
 }
 
 fn fill_random(buf: &mut [u8]) {

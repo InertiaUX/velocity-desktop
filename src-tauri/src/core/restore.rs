@@ -267,9 +267,11 @@ fn require_backup_dir(conn: &Connection, backup_path: &str) -> Result<PathBuf, C
             "Restore only uses backups in the backup folder.".into(),
         ));
     }
-    if !dir.join("manifest.json").is_file() || !dir.join("metadata.db").is_file() {
+    let has_manifest = dir.join("manifest.json").is_file();
+    let has_catalogue = dir.join("metadata.db").is_file();
+    if !has_manifest || !has_catalogue {
         return Err(CoreError::InvalidPath(
-            "That backup is missing its catalogue. Run Backup all again before restoring.".into(),
+            "This backup is incomplete (missing the save catalogue). Use a finished Ready backup, or run Backup again and let it finish before uploading.".into(),
         ));
     }
     Ok(dir)

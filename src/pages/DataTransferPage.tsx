@@ -229,8 +229,9 @@ export function DataTransferPage() {
           ) : (
             <>
               <p className="muted">
-                On {chosen.name}, open Settings, System, System Software, Data
-                Transfer, and select {computerName}.
+                Keep another backup before uploading. On {chosen.name}, open
+                Settings, System, System Software, Data Transfer, and select{' '}
+                {computerName}.
               </p>
               <button className="btn" type="button" disabled={!runtime} onClick={() => setUploadOpen(true)}>
                 Choose a backup

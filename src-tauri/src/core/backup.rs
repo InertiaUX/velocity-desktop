@@ -612,7 +612,8 @@ pub fn list_backup_runs(conn: &Connection) -> Result<Vec<BackupRun>, CoreError> 
                 continue;
             }
             let stamp = stamp_entry.file_name().to_string_lossy().into_owned();
-            let has_manifest = stamp_path.join("manifest.json").is_file();
+            let has_manifest = stamp_path.join("manifest.json").is_file()
+                && stamp_path.join("metadata.db").is_file();
             runs.push(BackupRun {
                 console_id: console_id.clone(),
                 stamp,
