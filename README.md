@@ -10,15 +10,15 @@ Velocity is not affiliated with PlayStation or SIE.
 
 ## Install
 
-Version 0.1.3 is on [Releases](https://github.com/InertiaUX/velocity-desktop-releases/releases/tag/v0.1.3).
+Version 0.1.4 is on [Releases](https://github.com/InertiaUX/velocity-desktop-releases/releases/tag/v0.1.4).
 
 | Platform | File |
 | --- | --- |
-| macOS Apple Silicon | [Velocity-Desktop-0.1.3-macOS-arm64.dmg](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.3/Velocity-Desktop-0.1.3-macOS-arm64.dmg) |
-| macOS Intel | [Velocity-Desktop-0.1.3-macOS-x86_64.dmg](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.3/Velocity-Desktop-0.1.3-macOS-x86_64.dmg) |
-| Windows x64 | [Velocity-Desktop-0.1.3-windows-x64-setup.exe](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.3/Velocity-Desktop-0.1.3-windows-x64-setup.exe) |
-| Linux x64 AppImage | [Velocity-Desktop-0.1.3-linux-x64.AppImage](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.3/Velocity-Desktop-0.1.3-linux-x64.AppImage) |
-| Linux x64 deb | [Velocity-Desktop-0.1.3-linux-x64.deb](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.3/Velocity-Desktop-0.1.3-linux-x64.deb) |
+| macOS Apple Silicon | [Velocity-Desktop-0.1.4-macOS-arm64.dmg](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.4/Velocity-Desktop-0.1.4-macOS-arm64.dmg) |
+| macOS Intel | [Velocity-Desktop-0.1.4-macOS-x86_64.dmg](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.4/Velocity-Desktop-0.1.4-macOS-x86_64.dmg) |
+| Windows x64 | [Velocity-Desktop-0.1.4-windows-x64-setup.exe](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.4/Velocity-Desktop-0.1.4-windows-x64-setup.exe) |
+| Linux x64 AppImage | [Velocity-Desktop-0.1.4-linux-x64.AppImage](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.4/Velocity-Desktop-0.1.4-linux-x64.AppImage) |
+| Linux x64 deb | [Velocity-Desktop-0.1.4-linux-x64.deb](https://github.com/InertiaUX/velocity-desktop-releases/releases/download/v0.1.4/Velocity-Desktop-0.1.4-linux-x64.deb) |
 
 ## Develop
 
@@ -39,6 +39,7 @@ See `docs/development-setup.md` for the rest of the commands.
 
 - `src/`: React interface
 - `src-tauri/`: Tauri shell and Rust core
+- `modules/community/`: experimental Community module folder that Settings can install
 - `docs/`: desktop architecture and setup notes
 
 ## Boundaries
@@ -53,4 +54,4 @@ See `docs/development-setup.md` for the rest of the commands.
 
 Pairing and Data Transfer use Velocity for session keys. The console you are pairing, backing up, or restoring can stay stock. Keep the popup open while Velocity is working.
 
-Open source does not claim a recorded console, pairing, or backup result. A host preview on loopback is a development process, not a console result.
+Open source does not claim a recorded console, pairing, backup, or payload-send result. A host preview on loopback is a development process, not a console result. The Payloads page can send the latest Velocity Engine payload after a confirm when a loader is already running. Desktop does not install a loader.

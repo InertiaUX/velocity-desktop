@@ -5,6 +5,14 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.1.4',
+    notes: [
+      'Upload no longer reports a generic PS5 disconnect when the real problem is session-key/API setup; the actual error is shown.',
+      'Incomplete backups are no longer shown as ready. Upload explains when manifest.json or metadata.db is missing.',
+      'The upload screen warns to keep another USB or PS+ backup before restoring. Do not delete the only console copy before a transfer is confirmed.',
+    ],
+  },
+  {
     version: '0.1.3',
     notes: [
       'A decrypted save is encrypted, re-signed, then decrypted again. An encrypted save is re-signed and stays encrypted.',

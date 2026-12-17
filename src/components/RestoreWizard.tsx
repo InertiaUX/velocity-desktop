@@ -151,10 +151,11 @@ export function RestoreWizard({
         <p className="modal-step">Upload</p>
         <h2 id="restore-wizard-title">Upload saves</h2>
         <p className="muted">
-          If {console.name} already has these saves, delete them on the console
-          first. Then open Settings, System, System Software, Data Transfer, and
-          select {computerName}. Keep this window open. This computer sends the
-          backup. The console does not need a payload.
+          Keep another copy of these saves before uploading (USB or PS+ backup).
+          If {console.name} already has the same saves, you may need to remove
+          them on the console first. Then open Settings, System, System
+          Software, Data Transfer, and select {computerName}. Keep this window
+          open. This computer sends the backup.
         </p>
         {!started ? (
           <div className="pair-panel">
