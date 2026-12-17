@@ -155,10 +155,7 @@ impl RestoreRuntime {
                 Ok(()) => set_status(&worker, |status| {
                     status.active = false;
                     status.done = true;
-                    status.completed_entries = status.total_entries.max(status.completed_entries);
-                    if !status.phase.to_lowercase().contains("finished") {
-                        status.phase = "Restore finished.".into();
-                    }
+                    status.current_entry_id = None;
                 }),
                 Err(err) => set_status(&worker, |status| {
                     status.active = false;
@@ -234,12 +231,11 @@ impl UploadProgress for SessionProgress {
         });
     }
 
-    fn entry(&mut self, entry_id: u32, index: usize, total: usize) {
+    fn entry(&mut self, entry_id: u32, completed: usize, total: usize) {
         set_status(&self.session, |status| {
             status.current_entry_id = Some(entry_id);
-            status.completed_entries = index.saturating_sub(1) as u32;
+            status.completed_entries = completed as u32;
             status.total_entries = total as u32;
-            status.phase = format!("Sending save {entry_id} ({index} of {total})");
         });
     }
 }

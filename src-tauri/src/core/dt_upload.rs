@@ -6,6 +6,7 @@
 //! `0xB2` type 1 catalogue, `0xB2` type 2 save entries as GFP5, and `0x94`
 //! disconnect. This is clean-room Velocity code.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
@@ -54,7 +55,7 @@ pub struct UploadTarget {
 
 pub trait UploadProgress: Send {
     fn phase(&mut self, message: &str);
-    fn entry(&mut self, entry_id: u32, index: usize, total: usize);
+    fn entry(&mut self, entry_id: u32, completed: usize, total: usize);
 }
 
 struct UploadFile {
@@ -88,9 +89,59 @@ struct PlannedReply {
 
 enum UploadNote {
     Phase(String),
-    Entry(u32, usize, usize),
+    Sending(u32),
+    Sent(u32),
     Finished,
     Failed(String),
+}
+
+#[derive(Default)]
+struct UploadState {
+    sent: HashSet<u32>,
+    pending: usize,
+    finished: bool,
+    failure: Option<String>,
+}
+
+impl UploadState {
+    fn observe(&mut self, note: UploadNote, total: usize, progress: &mut dyn UploadProgress) {
+        match note {
+            UploadNote::Phase(message) => progress.phase(&message),
+            UploadNote::Sending(id) => {
+                self.pending += 1;
+                progress.entry(id, self.sent.len(), total);
+                progress.phase(&format!("Sending save {id}"));
+            }
+            UploadNote::Sent(id) => {
+                self.pending = self.pending.saturating_sub(1);
+                self.sent.insert(id);
+                progress.entry(id, self.sent.len(), total);
+                progress.phase(&format!("Sent {} of {total} saves. Waiting for the PS5.", self.sent.len()));
+            }
+            UploadNote::Finished => self.finished = true,
+            UploadNote::Failed(err) => {
+                self.failure.get_or_insert(err);
+            }
+        }
+    }
+
+    fn result(self, total: usize, host: &str) -> Result<String, String> {
+        if let Some(err) = self.failure {
+            return Err(err);
+        }
+        if !self.finished {
+            return Err(format!(
+                "The PlayStation did not finish Data Transfer. Select {host} on the console and keep this window open."
+            ));
+        }
+        if self.pending != 0 {
+            return Err("The session closed during a save upload. Check the PS5 before retrying.".into());
+        }
+        if self.sent.is_empty() {
+            return Err("The session closed before any saves were sent. Check Data Transfer on the PS5.".into());
+        }
+        Ok(format!("Sent {} of {total} saves. Confirm the result on the PS5.", self.sent.len()))
+    }
 }
 
 pub fn bind_upload_ports() -> Result<UploadSockets, CoreError> {
@@ -133,22 +184,13 @@ pub fn serve_upload(
     let version = protocol_version_for_firmware(Some(target.firmware.as_str()));
     let address = pairing::mapped_address_bytes(target.bind_ip);
     let deadline = Instant::now() + SERVE_WAIT;
-    let mut finished = false;
-    let mut last_error: Option<String> = None;
+    let mut state = UploadState::default();
 
-    while Instant::now() < deadline && !stop.load(Ordering::SeqCst) && !finished {
+    while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
         while let Ok(note) = rx.try_recv() {
-            match note {
-                UploadNote::Phase(message) => progress.phase(&message),
-                UploadNote::Entry(id, index, count) => progress.entry(id, index, count),
-                UploadNote::Finished => finished = true,
-                UploadNote::Failed(err) => {
-                    last_error = Some(err.clone());
-                    progress.phase(&err);
-                }
-            }
+            state.observe(note, total, progress);
         }
-        if finished || last_error.is_some() {
+        if state.finished || state.failure.is_some() {
             break;
         }
         answer_search(&sockets.discovery, &target);
@@ -161,7 +203,6 @@ pub fn serve_upload(
             Arc::clone(&stop),
             version,
             address,
-            total,
             tx.clone(),
         );
         accept_one(
@@ -173,41 +214,19 @@ pub fn serve_upload(
             Arc::clone(&stop),
             version,
             address,
-            total,
             tx.clone(),
         );
         thread::sleep(Duration::from_millis(40));
     }
+    let cancelled = stop.swap(true, Ordering::SeqCst);
     while let Ok(note) = rx.try_recv() {
-        match note {
-            UploadNote::Phase(message) => {
-                last_error = Some(message.clone());
-                progress.phase(&message);
-            }
-            UploadNote::Entry(id, index, count) => progress.entry(id, index, count),
-            UploadNote::Finished => finished = true,
-            UploadNote::Failed(err) => {
-                last_error = Some(err.clone());
-                progress.phase(&err);
-            }
-        }
+        state.observe(note, total, progress);
     }
-    let cancelled = stop.load(Ordering::SeqCst);
-    stop.store(true, Ordering::SeqCst);
     if cancelled {
         return Err("Restore cancelled.".into());
     }
-    if finished {
-        progress.phase("Restore finished. The PlayStation closed the transfer.");
-        return Ok(());
-    }
-    if let Some(err) = last_error {
-        return Err(err);
-    }
-    let host_name = target.host_name.clone();
-    Err(format!(
-        "The PlayStation did not finish Data Transfer. Select {host_name} on the console and keep this window open."
-    ))
+    progress.phase(&state.result(total, &target.host_name)?);
+    Ok(())
 }
 
 fn answer_search(socket: &UdpSocket, target: &UploadTarget) {
@@ -238,7 +257,6 @@ fn accept_one(
     stop: Arc<AtomicBool>,
     version: u16,
     address: [u8; 16],
-    total: usize,
     tx: std::sync::mpsc::Sender<UploadNote>,
 ) {
     let (stream, from) = match listener.accept() {
@@ -260,7 +278,6 @@ fn accept_one(
             stop,
             version,
             address,
-            total,
             tx.clone(),
         );
         if let Err(err) = result {
@@ -287,7 +304,6 @@ fn handle_connection(
     stop: Arc<AtomicBool>,
     version: u16,
     address: [u8; 16],
-    total: usize,
     tx: std::sync::mpsc::Sender<UploadNote>,
 ) -> Result<(), String> {
     let mut channel = SourceChannel::accept(stream, &keys, version, &stop)?;
@@ -299,7 +315,7 @@ fn handle_connection(
             return Err("Restore cancelled.".into());
         }
         let (header, body) = channel.read_command(&stop)?;
-        let planned = plan_reply(header.cmd, &body, data_channel, &address, &catalogue);
+        let planned = plan_reply(header.cmd, &body, data_channel, &address);
         match planned.follow {
             Follow::None => {
                 channel.respond(header.cmd, header.sub, 0, &planned.body, &stop)?;
@@ -309,21 +325,23 @@ fn handle_connection(
                 channel.respond(header.cmd, header.sub, 0, &catalogue.metadata, &stop)?;
             }
             Follow::Entry(entry_id) => {
-                channel.respond(header.cmd, header.sub, 0, &[], &stop)?;
                 let Some(entry) = catalogue.entries.iter().find(|entry| entry.id == entry_id) else {
-                    return Err(format!("The PlayStation asked for save {entry_id}, which is not in this backup."));
+                    let _ = tx.send(UploadNote::Failed(format!(
+                        "Save {entry_id} is absent from this backup. Choose a backup containing that save."
+                    )));
+                    return Ok(());
                 };
-                let index = catalogue
-                    .entries
-                    .iter()
-                    .position(|entry| entry.id == entry_id)
-                    .unwrap_or(0)
-                    + 1;
-                let _ = tx.send(UploadNote::Entry(entry_id, index, total));
-                let _ = tx.send(UploadNote::Phase(format!(
-                    "Sending save {entry_id} ({index} of {total})"
-                )));
-                send_entry(&mut channel, entry, &stop)?;
+                let _ = tx.send(UploadNote::Sending(entry_id));
+                let result = channel
+                    .respond(header.cmd, header.sub, 0, &[], &stop)
+                    .and_then(|_| send_entry(&mut channel, entry, &stop));
+                if let Err(err) = result {
+                    let _ = tx.send(UploadNote::Failed(format!(
+                        "Could not send save {entry_id}. {err}"
+                    )));
+                    return Ok(());
+                }
+                let _ = tx.send(UploadNote::Sent(entry_id));
             }
             Follow::Finish => {
                 channel.respond(header.cmd, header.sub, 0, &[], &stop)?;
@@ -339,7 +357,6 @@ fn plan_reply(
     body: &[u8],
     data_channel: bool,
     address: &[u8; 16],
-    catalogue: &UploadCatalogue,
 ) -> PlannedReply {
     if cmd == CMD_DISCONNECT {
         return PlannedReply {
@@ -370,12 +387,10 @@ fn plan_reply(
         }
         if kind == Some(2) {
             if let Some(entry_id) = id {
-                if catalogue.entries.iter().any(|entry| entry.id == entry_id) {
-                    return PlannedReply {
-                        body: Vec::new(),
-                        follow: Follow::Entry(entry_id),
-                    };
-                }
+                return PlannedReply {
+                    body: Vec::new(),
+                    follow: Follow::Entry(entry_id),
+                };
             }
         }
     }
@@ -672,34 +687,76 @@ mod tests {
     use super::*;
     use super::super::dt_download::{EntryManifest, FileManifest, RootManifest, build_gfp5};
 
+    #[derive(Default)]
+    struct Counts(Vec<usize>);
+
+    impl UploadProgress for Counts {
+        fn phase(&mut self, _: &str) {}
+        fn entry(&mut self, _: u32, completed: usize, _: usize) {
+            self.0.push(completed);
+        }
+    }
+
+    #[test]
+    fn disconnect_without_saves_is_not_success() {
+        let mut state = UploadState::default();
+        state.observe(UploadNote::Finished, 3, &mut Counts::default());
+        assert!(state.result(3, "pc").is_err());
+    }
+
+    #[test]
+    fn only_unique_completed_writes_count() {
+        let mut state = UploadState::default();
+        let mut counts = Counts::default();
+        for id in [9, 9, 2] {
+            state.observe(UploadNote::Sending(id), 3, &mut counts);
+            state.observe(UploadNote::Sent(id), 3, &mut counts);
+        }
+        state.observe(UploadNote::Finished, 3, &mut counts);
+        assert_eq!(counts.0, vec![0, 1, 1, 1, 1, 2]);
+        assert!(state.result(3, "pc").unwrap().contains("2 of 3"));
+    }
+
+    #[test]
+    fn interrupted_entry_after_a_complete_one_is_not_success() {
+        let mut state = UploadState::default();
+        for note in [UploadNote::Sending(1), UploadNote::Sent(1),
+                     UploadNote::Sending(2), UploadNote::Finished] {
+            state.observe(note, 2, &mut Counts::default());
+        }
+        assert!(state.result(2, "pc").is_err());
+    }
+
+    #[test]
+    fn failure_survives_disconnect_and_late_phase() {
+        let mut state = UploadState::default();
+        for note in [UploadNote::Failed("first".into()), UploadNote::Finished,
+                     UploadNote::Phase("waiting".into()), UploadNote::Failed("second".into())] {
+            state.observe(note, 1, &mut Counts::default());
+        }
+        assert_eq!(state.result(1, "pc").unwrap_err(), "first");
+    }
+
     #[test]
     fn plans_catalogue_then_entry_then_disconnect() {
-        let catalogue = UploadCatalogue {
-            metadata: b"meta".to_vec(),
-            entries: vec![UploadEntry {
-                id: 7,
-                files: Vec::new(),
-                final_header: vec![0; GFP5_HEADER_SIZE],
-            }],
-        };
         let address = [0u8; 16];
         let meta = plan_reply(CMD_TRANSFER, &{
             let mut body = [0u8; 8];
             body[..4].copy_from_slice(&1u32.to_le_bytes());
             body[4..].copy_from_slice(&1u32.to_le_bytes());
             body
-        }, true, &address, &catalogue);
+        }, true, &address);
         assert!(matches!(meta.follow, Follow::Metadata));
         let entry = plan_reply(CMD_TRANSFER, &{
             let mut body = [0u8; 8];
             body[..4].copy_from_slice(&2u32.to_le_bytes());
             body[4..].copy_from_slice(&7u32.to_le_bytes());
             body
-        }, true, &address, &catalogue);
+        }, true, &address);
         assert!(matches!(entry.follow, Follow::Entry(7)));
-        let bye = plan_reply(CMD_DISCONNECT, &[], false, &address, &catalogue);
+        let bye = plan_reply(CMD_DISCONNECT, &[], false, &address);
         assert!(matches!(bye.follow, Follow::Finish));
-        let echo = plan_reply(CMD_ECHO, &4_000_000u64.to_le_bytes(), true, &address, &catalogue);
+        let echo = plan_reply(CMD_ECHO, &4_000_000u64.to_le_bytes(), true, &address);
         assert!(matches!(echo.follow, Follow::None));
         assert!(echo.body.is_empty());
     }
