@@ -5,6 +5,14 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.1.6',
+    notes: [
+      'Upload progress counts each save after its write finishes, including subset and out-of-order requests from the PS5.',
+      'A session that closes before any save is sent, or during a pending write, is reported as an error instead of a finished restore.',
+      'The restore result asks you to confirm on the PS5. Desktop can verify its writes, but not that the console applied them.',
+    ],
+  },
+  {
     version: '0.1.5',
     notes: [
       'Community can Connect with GitHub, browse shared saves, and publish a draft release from your library.',
