@@ -14,6 +14,22 @@ import type {
   LibrarySave,
   PairingStatus,
   UsbAccount,
+  CommunityInspect,
+  CommunitySharePackage,
+  CommunityListing,
+  CommunityDownloadStatus,
+  GithubAccount,
+  GithubDeviceStart,
+  GithubDeviceStatus,
+  GithubShareStatus,
+  ModuleInspect,
+  InstalledModule,
+  ModulesFolder,
+  ConsoleWorkspace,
+  WorkspaceConsole,
+  EnginePayloadInfo,
+  EnginePayloadStatus,
+  EngineSendResult,
 } from './types'
 
 export function isDesktopRuntime(): boolean {
@@ -225,6 +241,129 @@ export async function pickFolder(title: string): Promise<string | null> {
     multiple: false,
   })
   return typeof selected === 'string' ? selected : null
+}
+
+export async function inspectCommunitySave(path: string): Promise<CommunityInspect> {
+  return invoke<CommunityInspect>('inspect_community_save', { path })
+}
+
+export async function prepareCommunityShare(
+  path: string,
+  titleName: string,
+  description: string,
+): Promise<CommunitySharePackage> {
+  return invoke<CommunitySharePackage>('prepare_community_share', {
+    path,
+    titleName,
+    description,
+  })
+}
+
+export async function getGithubAccount(): Promise<GithubAccount> {
+  return invoke<GithubAccount>('github_account')
+}
+
+export async function startGithubConnect(): Promise<GithubDeviceStart> {
+  return invoke<GithubDeviceStart>('start_github_connect')
+}
+
+export async function githubConnectStatus(): Promise<GithubDeviceStatus> {
+  return invoke<GithubDeviceStatus>('github_connect_status')
+}
+
+export async function disconnectGithub(): Promise<GithubAccount> {
+  return invoke<GithubAccount>('disconnect_github')
+}
+
+export async function startGithubShare(
+  path: string,
+  titleName: string,
+  description: string,
+): Promise<GithubShareStatus> {
+  return invoke<GithubShareStatus>('start_github_share', {
+    path,
+    titleName,
+    description,
+  })
+}
+
+export async function githubShareStatus(): Promise<GithubShareStatus> {
+  return invoke<GithubShareStatus>('github_share_status')
+}
+
+export async function cancelGithubShare(): Promise<GithubShareStatus> {
+  return invoke<GithubShareStatus>('cancel_github_share')
+}
+
+export async function listCommunitySaves(): Promise<CommunityListing[]> {
+  return invoke<CommunityListing[]>('list_community_saves')
+}
+
+export async function verifyCommunityRelease(url: string): Promise<CommunityListing> {
+  return invoke<CommunityListing>('verify_community_release', { url })
+}
+
+export async function startCommunityDownload(url: string): Promise<CommunityDownloadStatus> {
+  return invoke<CommunityDownloadStatus>('start_community_download', { url })
+}
+
+export async function communityDownloadStatus(): Promise<CommunityDownloadStatus> {
+  return invoke<CommunityDownloadStatus>('community_download_status')
+}
+
+export async function cancelCommunityDownload(
+  generation?: number,
+): Promise<CommunityDownloadStatus> {
+  return invoke<CommunityDownloadStatus>('cancel_community_download', { generation })
+}
+
+export async function getConsoleWorkspace(): Promise<ConsoleWorkspace> {
+  return invoke<ConsoleWorkspace>('console_workspace')
+}
+
+export async function stopConsolePayload(id: string): Promise<WorkspaceConsole> {
+  return invoke<WorkspaceConsole>('stop_console_payload', { id })
+}
+
+export async function getEnginePayloadStatus(): Promise<EnginePayloadStatus> {
+  return invoke<EnginePayloadStatus>('engine_payload_status')
+}
+
+export async function fetchLatestEnginePayload(): Promise<EnginePayloadInfo> {
+  return invoke<EnginePayloadInfo>('fetch_latest_engine_payload')
+}
+
+export async function sendEnginePayload(
+  id: string,
+  source: 'latest' | 'folder',
+): Promise<EngineSendResult> {
+  return invoke<EngineSendResult>('send_engine_payload', { id, source })
+}
+
+export async function getModulesFolder(): Promise<ModulesFolder> {
+  return invoke<ModulesFolder>('modules_folder')
+}
+
+export async function getCommunityModuleSource(): Promise<string | null> {
+  return invoke<string | null>('community_module_source')
+}
+
+export async function inspectModuleFolder(path: string): Promise<ModuleInspect> {
+  return invoke<ModuleInspect>('inspect_module_folder', { path })
+}
+
+export async function installModuleFolder(
+  path: string,
+  acceptedThirdPartyWarning: boolean,
+): Promise<InstalledModule> {
+  return invoke<InstalledModule>('install_module_folder', {
+    path,
+    acceptedThirdPartyWarning,
+  })
+}
+
+export async function uninstallModule(id: string): Promise<ModulesFolder> {
+  return invoke<ModulesFolder>('uninstall_module', { id })
 }
 
 export async function pickFile(title: string): Promise<string | null> {

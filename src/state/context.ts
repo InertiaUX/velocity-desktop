@@ -4,6 +4,7 @@ import type {
   ConsoleRecord,
   CoreStatus,
   DesktopSettings,
+  ModulesFolder,
 } from '../lib/types'
 
 export type DesktopContextValue = {
@@ -13,7 +14,10 @@ export type DesktopContextValue = {
   status: CoreStatus | null
   activity: ActivityEvent[]
   consoles: ConsoleRecord[]
+  modules: ModulesFolder | null
+  communityEnabled: boolean
   refresh: () => Promise<void>
+  refreshModules: () => Promise<void>
   saveSettings: (settings: DesktopSettings) => Promise<void>
 }
 

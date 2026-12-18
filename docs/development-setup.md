@@ -66,6 +66,15 @@ export CARGO_TARGET_DIR="$HOME/.cache/velocity-desktop/target"
 ../../scripts/package-desktop.sh
 ```
 
+## Community GitHub Connect
+
+Desktop ships the public VelocitySaves GitHub App Client ID and slug. Connect uses device flow; tokens stay in the OS keychain (`keyring` with platform backends). No client secret and no App private key on this machine. To point a build at a different App:
+
+```bash
+export VELOCITY_GITHUB_APP_CLIENT_ID=...
+export VELOCITY_GITHUB_APP_SLUG=...
+```
+
 ## What this foundation includes
 
 - Tauri 2 window named Velocity

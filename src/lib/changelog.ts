@@ -5,6 +5,16 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.1.5',
+    notes: [
+      'Community can Connect with GitHub, browse shared saves, and publish a draft release from your library.',
+      'Game titles use the PlayStation Titles catalog so library and Community show real names when Velocity has them.',
+      'Upload no longer reports a generic PS5 disconnect when the real problem is session-key/API setup; the actual error is shown.',
+      'Incomplete backups are no longer shown as ready. Upload explains when manifest.json or metadata.db is missing.',
+      'The upload screen warns to keep another USB or PS+ backup before restoring. Do not delete the only console copy before a transfer is confirmed.',
+    ],
+  },
+  {
     version: '0.1.4',
     notes: [
       'Upload no longer reports a generic PS5 disconnect when the real problem is session-key/API setup; the actual error is shown.',

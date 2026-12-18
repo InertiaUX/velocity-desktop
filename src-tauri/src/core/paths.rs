@@ -11,6 +11,8 @@ use crate::error::CoreError;
 pub struct AppPaths {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
+    pub modules_dir: PathBuf,
+    pub engine_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -24,11 +26,20 @@ impl AppPaths {
 
     pub fn from_data_dir(data_dir: PathBuf) -> Self {
         let db_path = data_dir.join("velocity.db");
-        Self { data_dir, db_path }
+        let modules_dir = data_dir.join("modules");
+        let engine_dir = data_dir.join("engine");
+        Self {
+            data_dir,
+            db_path,
+            modules_dir,
+            engine_dir,
+        }
     }
 
     pub fn ensure(&self) -> Result<(), CoreError> {
         fs::create_dir_all(&self.data_dir)?;
+        fs::create_dir_all(&self.modules_dir)?;
+        fs::create_dir_all(&self.engine_dir)?;
         Ok(())
     }
 }

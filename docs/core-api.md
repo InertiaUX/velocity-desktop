@@ -20,7 +20,7 @@ Returns:
 }
 ```
 
-`pairingApiUrl` is the Velocity API used for pairing-key jobs. The default is `https://api.vty.dev`. HTTPS is required, except loopback HTTP for a local broker. Desktop does not store a submit token. A pairing job returns a one-time read token that Desktop keeps in memory until that result is read.
+`pairingApiUrl` is the Velocity API used for pairing-key jobs and save jobs. The default is `https://api.vty.dev`, and that is the URL to keep. A custom HTTPS origin is accepted when someone is running a broker that speaks the same contract. Loopback HTTP is only for a broker on that computer. Desktop does not store a submit token. A pairing job returns a one-time read token that Desktop keeps in memory until that result is read.
 
 ## `update_settings`
 
@@ -145,3 +145,79 @@ Copies that finished file into the library folder, next to the original save, an
 ## `cancel_save_job`
 
 Asks the running save job to stop. It does not wait for the worker thread.
+
+## `inspect_community_save`
+
+Reads a dropped file or folder and returns game, title ID, size, whether it is a sealed image or a decrypted folder, whether an account ID is present, and whether the save is ready to share. A path that is not a PlayStation save is rejected. Encrypted saves are not ready to share until they are decrypted. This command, and the other Community commands, refuse work unless the Community module is installed.
+
+## `prepare_community_share`
+
+Writes a share folder with `velocity-community.json`. Accepts the save path, a game title, and a save description. If the save has no PPSA, the game title is required so Community search can find it. The description is required and can be 100%, Platinum, or what the save contains. Desktop copies the decrypted save, clears ACCOUNT_ID on that copy, then packs the copy. The original save is left as it is. Encrypted saves are rejected until they are decrypted. A save under GitHub's 2 GiB file limit is packed as one archive plus the manifest. A larger save keeps each file, and splits any file that is itself over the limit. The reply includes the GitHub repository name, release tag, title, description, and notes for the manual upload fallback.
+
+## `github_account`, `start_github_connect`, `github_connect_status`, `disconnect_github`
+
+GitHub App device-flow Connect for Community share. Tokens stay in the OS keychain. `start_github_connect` returns the user code and opens the device login path. `disconnect_github` clears the local tokens.
+
+## `start_github_share`, `github_share_status`, `cancel_github_share`
+
+After Connect, prepares the save and uploads it to that user's public `velocity-saves` repo as a draft release, then publishes it. Progress reports file count and bytes. Cancel stops the upload.
+
+## `list_community_saves`
+
+Returns community listings grouped later by the window. Desktop reads a public catalog file and GitHub issues titled as community saves, then checks each GitHub release. Locally listed saves stay on this computer.
+
+## `verify_community_release`
+
+Reads a public GitHub release link, checks that the files match the community manifest, and lists the save.
+
+## `start_community_download`
+
+Downloads every GitHub file for a listed save, checks each SHA-256, rebuilds the original save, and copies it into Save Library. Restore to a console stays a separate step.
+
+## `community_download_status`
+
+Returns file count, bytes, current file, and error for the community download.
+
+## `cancel_community_download`
+
+Stops the community download. A failed hash or a missing part leaves the save incomplete.
+
+## `console_workspace`
+
+Returns the jailbroken-console workspace: answering managers, console saves, USB presence, running Velocity Engine status, the payload folder, and payload files in that folder. Consoles uses this after a PlayStation is selected. Host preview can appear here as a development process. It is not a hardware result.
+
+## `stop_console_payload`
+
+Asks the selected Velocity manager to stop with `POST /v1/shutdown` and `X-Velocity-Confirm: shutdown`. A running job or a mounted save leaves the manager up.
+
+## `engine_payload_status`
+
+Returns the cached latest Velocity Engine payload, a newer Velocity Engine file from the payload folder if one exists, and the local PlayStations that can receive a send. It also reports whether loader port 9021 is answering. Host preview stays off this send list.
+
+## `fetch_latest_engine_payload`
+
+Downloads the latest public `velocity-engine.elf`, checks `SHA256SUMS`, and stores that copy in local app data.
+
+## `send_engine_payload`
+
+Sends the chosen Velocity Engine file to a local PlayStation after the caller has confirmed. Desktop checks the loader port, refuses port 8082, writes the ELF, and waits for a new manager `instance_id`. Desktop does not install a loader. A new manager start is not a hardware result.
+
+## `modules_folder`
+
+Creates the Velocity `modules` folder in app data if needed, then returns that path and the installed modules.
+
+## `community_module_source`
+
+Returns the Community module folder shipped with this Desktop build, or null if that folder is missing. Settings uses it to install the experimental Community module.
+
+## `inspect_module_folder`
+
+Reads a module folder, checks `velocity-module.json` and file hashes, and returns the name, author, permissions, and whether the author is a third party.
+
+## `install_module_folder`
+
+Copies a checked module folder into `modules/<id>/`. A third-party module is refused unless `acceptedThirdPartyWarning` is true. This Desktop build installs modules that use `panel` and `storage`.
+
+## `uninstall_module`
+
+Removes one installed module folder from the Velocity `modules` folder.

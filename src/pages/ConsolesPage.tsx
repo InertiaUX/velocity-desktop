@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router'
 import { ConsoleArt } from '../components/ConsoleArt'
+import { ConsoleWork } from '../components/ConsoleWork'
 import { EmptyState } from '../components/EmptyState'
 import { Loading } from '../components/Loading'
 import { PairWizard } from '../components/PairWizard'
@@ -10,54 +12,75 @@ import {
   discoverPlaystations,
   findUsbAccounts,
   forgetConsole,
+  getConsoleWorkspace,
   linkConsole,
-  openConsoleDashboard,
   pickFolder,
   probeConsole,
   refreshConsoles,
   renameConsole,
   unpairConsole,
 } from '../lib/core'
-import type { ConsoleRecord, UsbAccount } from '../lib/types'
+import type { ConsoleRecord, ConsoleWorkspace, UsbAccount, WorkspaceConsole } from '../lib/types'
 import { useDesktop } from '../state/context'
 
-function kindLabel(console: ConsoleRecord): string {
-  if (console.kind === 'playstation') {
-    return console.hostType?.trim() || 'PS5'
+type ConsoleTile = {
+  id: string
+  name: string
+  address: string
+  kind: string
+  record: ConsoleRecord | null
+  workspace: WorkspaceConsole | null
+}
+
+function kindLabel(tile: ConsoleTile): string {
+  if (tile.workspace?.hostPreview) {
+    return 'Development'
+  }
+  if (tile.record?.kind === 'playstation' || tile.kind === 'playstation') {
+    return tile.record?.hostType?.trim() || 'PS5'
   }
   return 'Velocity'
 }
 
-function statusLabel(console: ConsoleRecord): string {
-  if (console.kind === 'playstation') {
-    if (console.linkState === 'linked') {
-      return console.standby ? 'Paired, standby' : 'Paired'
+function statusLabel(tile: ConsoleTile): string {
+  if (tile.record?.kind === 'playstation') {
+    if (tile.record.linkState === 'linked') {
+      return tile.record.standby ? 'Paired, standby' : 'Paired'
     }
-    return 'Not answering'
+    return tile.workspace?.engineRunning ? 'Velocity running' : 'Saved'
   }
-  return console.engineRunning ? 'Velocity running' : 'Not answering'
+  if (tile.workspace?.engineRunning || tile.record?.engineRunning) {
+    return 'Velocity running'
+  }
+  return 'Not answering'
 }
 
-function statusClass(console: ConsoleRecord): string {
-  if (console.kind === 'playstation') {
-    return console.linkState === 'linked' ? 'pill pill-ok' : 'pill'
+function statusClass(tile: ConsoleTile): string {
+  if (tile.record?.kind === 'playstation' && tile.record.linkState === 'linked') {
+    return 'pill pill-ok'
   }
-  return console.engineRunning ? 'pill pill-ok' : 'pill'
+  return tile.workspace?.engineRunning || tile.record?.engineRunning
+    ? 'pill pill-ok'
+    : 'pill'
 }
 
-function secondaryLine(console: ConsoleRecord): string {
-  if (console.kind === 'playstation') {
-    return [console.address, console.firmwareLabel ?? console.firmware]
+function secondaryLine(tile: ConsoleTile): string {
+  if (tile.record?.kind === 'playstation') {
+    return [tile.address, tile.record.firmwareLabel ?? tile.record.firmware]
       .filter(Boolean)
       .join(' · ')
   }
-  return [`${console.address}:${console.port}`, console.environment]
+  const port = tile.workspace?.port ?? tile.record?.port
+  return [port ? `${tile.address}:${port}` : tile.address, tile.record?.environment]
     .filter(Boolean)
     .join(' · ')
 }
 
 export function ConsolesPage() {
   const { runtime, consoles, refresh, status } = useDesktop()
+  const [workspace, setWorkspace] = useState<ConsoleWorkspace | null>(null)
+  const [workspaceLoading, setWorkspaceLoading] = useState(false)
+  const workspaceLoaded = useRef(false)
   const [manualAddress, setManualAddress] = useState('')
   const [manualKind, setManualKind] = useState<'playstation' | 'manager'>('playstation')
   const [busy, setBusy] = useState<string | null>(null)
@@ -67,20 +90,87 @@ export function ConsolesPage() {
   const [usbAccounts, setUsbAccounts] = useState<UsbAccount[]>([])
   const [usbChoice, setUsbChoice] = useState('')
   const [pairingId, setPairingId] = useState<string | null>(null)
-  const [nameDraft, setNameDraft] = useState('')
+  const [nameDraft, setNameDraft] = useState<string | null>(null)
+
+  const tiles = useMemo(() => {
+    const items: ConsoleTile[] = consoles.map((console) => ({
+      id: console.id,
+      name: console.name,
+      address: console.address,
+      kind: console.kind,
+      record: console,
+      workspace:
+        workspace?.consoles.find((item) => item.address === console.address) ??
+        null,
+    }))
+    for (const item of workspace?.consoles ?? []) {
+      if (items.some((tile) => tile.address === item.address)) {
+        continue
+      }
+      items.push({
+        id: item.id,
+        name: item.name,
+        address: item.address,
+        kind: item.hostPreview ? 'manager' : 'playstation',
+        record: null,
+        workspace: item,
+      })
+    }
+    return items
+  }, [consoles, workspace])
 
   const selected = useMemo(
-    () => consoles.find((console) => console.id === selectedId) ?? null,
-    [consoles, selectedId],
+    () => tiles.find((tile) => tile.id === selectedId) ?? tiles[0] ?? null,
+    [tiles, selectedId],
   )
-  useEffect(() => {
-    setNameDraft(selected?.name ?? '')
-  }, [selected?.id, selected?.name])
+  const draftName = nameDraft ?? selected?.name ?? ''
 
   const pairingConsole = useMemo(
     () => consoles.find((console) => console.id === pairingId) ?? null,
     [consoles, pairingId],
   )
+
+  async function refreshWorkspace() {
+    if (!runtime) {
+      return
+    }
+    setWorkspaceLoading(true)
+    try {
+      setWorkspace(await getConsoleWorkspace())
+    } finally {
+      setWorkspaceLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!runtime) {
+      return
+    }
+    let cancelled = false
+    if (!workspaceLoaded.current) {
+      setWorkspaceLoading(true)
+    }
+    void getConsoleWorkspace()
+      .then((next) => {
+        if (!cancelled) {
+          setWorkspace(next)
+          workspaceLoaded.current = true
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setWorkspaceLoading(false)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [runtime, consoles])
 
   async function run(kind: string, work: () => Promise<void>) {
     if (!runtime) {
@@ -91,6 +181,7 @@ export function ConsolesPage() {
     try {
       await work()
       await refresh()
+      await refreshWorkspace()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -98,16 +189,16 @@ export function ConsolesPage() {
     }
   }
 
-  function selectConsole(console: ConsoleRecord) {
-    setSelectedId(console.id)
-    setNameDraft(console.name)
+  function selectConsole(tile: ConsoleTile) {
+    setSelectedId(tile.id)
+    setNameDraft(tile.name)
     setAccountDraft('')
     setUsbAccounts([])
     setUsbChoice('')
   }
 
   function startPairing(console: ConsoleRecord) {
-    selectConsole(console)
+    setSelectedId(console.id)
     setPairingId(console.id)
   }
 
@@ -116,8 +207,8 @@ export function ConsolesPage() {
       <header className="page-header">
         <h1>Consoles</h1>
         <p className="muted">
-          Locate PlayStations and Velocity managers. Pair a PS5, then move saves
-          from Data Transfer.
+          Find a PlayStation, then stay on that console for pairing, saves,
+          and jobs.
         </p>
       </header>
       {error ? <p className="error">{error}</p> : null}
@@ -224,98 +315,66 @@ export function ConsolesPage() {
         </details>
       </section>
 
-      {consoles.length === 0 ? (
+      {tiles.length === 0 ? (
         <EmptyState
           title="No consoles saved"
           body="Find PlayStations, find Velocity, or enter an IP address."
         />
       ) : (
         <div className="console-grid">
-          {consoles.map((console) => {
-            const selectedRow = console.id === selectedId
+          {tiles.map((tile) => {
+            const selectedRow = tile.id === selected?.id
             const needsPair =
-              console.kind === 'playstation' && console.linkState !== 'linked'
+              tile.record?.kind === 'playstation' &&
+              tile.record.linkState !== 'linked'
             return (
               <article
                 className={selectedRow ? 'console-tile selected' : 'console-tile'}
-                key={console.id}
+                key={tile.id}
               >
                 <button
                   className="console-tile-main"
                   type="button"
-                  onClick={() => selectConsole(console)}
+                  onClick={() => selectConsole(tile)}
                   aria-pressed={selectedRow}
                 >
                   <span className="console-art">
-                    <ConsoleArt kind={console.kind} />
+                    <ConsoleArt kind={tile.record?.kind ?? tile.kind} />
                   </span>
-                  <span className="console-tile-name">{console.name}</span>
+                  <span className="console-tile-name">{tile.name}</span>
                   <span className="console-tile-sub">
-                    <span className="console-tile-kind">{kindLabel(console)}</span>
-                    {needsPair && console.reachable ? null : (
-                      <span className={statusClass(console)}>
-                        {statusLabel(console)}
-                      </span>
+                    <span className="console-tile-kind">{kindLabel(tile)}</span>
+                    {needsPair && tile.record?.reachable ? null : (
+                      <span className={statusClass(tile)}>{statusLabel(tile)}</span>
                     )}
                   </span>
-                  <span className="console-tile-meta">{secondaryLine(console)}</span>
+                  <span className="console-tile-meta">{secondaryLine(tile)}</span>
                 </button>
                 <div className="console-tile-actions">
-                  {needsPair ? (
+                  {needsPair && tile.record ? (
                     <button
                       className="btn btn-small"
                       type="button"
                       disabled={!runtime || busy !== null}
-                      onClick={() => startPairing(console)}
+                      onClick={() => startPairing(tile.record!)}
                     >
                       Pair
                     </button>
                   ) : null}
-                  <button
-                    className="btn btn-small"
-                    type="button"
-                    disabled={!runtime || busy !== null}
-                    onClick={() =>
-                      void run(console.id, async () => {
-                        await probeConsole(console.id)
-                      })
-                    }
-                  >
-                    {busy === console.id ? 'Checking…' : 'Check'}
-                  </button>
-                  {console.kind !== 'playstation' || console.managerRunning ? (
+                  {tile.record ? (
                     <button
                       className="btn btn-small"
                       type="button"
-                      disabled={!runtime}
+                      disabled={!runtime || busy !== null}
                       onClick={() =>
-                        void openConsoleDashboard(
-                          console.address,
-                          console.managerPort ?? console.port,
-                        )
+                        void run(tile.record!.id, async () => {
+                          await probeConsole(tile.record!.id)
+                        })
                       }
                     >
-                      Dashboard
+                      {busy === tile.record.id ? 'Checking…' : 'Check'}
                     </button>
                   ) : null}
-                  <button
-                    className="btn btn-small"
-                    type="button"
-                    disabled={!runtime || busy !== null}
-                    onClick={() =>
-                      void run(`forget-${console.id}`, async () => {
-                        await forgetConsole(console.id)
-                        if (selectedId === console.id) {
-                          setSelectedId(null)
-                        }
-                        if (pairingId === console.id) {
-                          setPairingId(null)
-                        }
-                      })
-                    }
-                  >
-                    Forget
-                  </button>
                 </div>
               </article>
             )
@@ -330,101 +389,148 @@ export function ConsolesPage() {
               <h2>{selected.name}</h2>
               <p className="path">{secondaryLine(selected)}</p>
             </div>
-            {selected.kind === 'playstation' &&
-            selected.linkState !== 'linked' &&
-            selected.reachable ? null : (
-              <span className={statusClass(selected)}>{statusLabel(selected)}</span>
-            )}
+            <span className={statusClass(selected)}>{statusLabel(selected)}</span>
           </div>
           <p className="console-detail">
-            {selected.kind === 'playstation'
+            {selected.record?.kind === 'playstation'
               ? [
-                  selected.hostId ? `Host ID ${selected.hostId}` : null,
-                  selected.accountHint,
-                  selected.lastSeenAt ? `Last seen ${selected.lastSeenAt}` : null,
+                  selected.record.hostId ? `Host ID ${selected.record.hostId}` : null,
+                  selected.record.accountHint,
+                  selected.record.lastSeenAt
+                    ? `Last seen ${selected.record.lastSeenAt}`
+                    : null,
                 ]
                   .filter(Boolean)
                   .join(' · ')
               : [
-                  selected.payload,
-                  selected.hardwareVerified ? 'Hardware verified' : 'Hardware unverified',
-                  selected.lastSeenAt ? `Last seen ${selected.lastSeenAt}` : null,
+                  selected.record?.payload,
+                  selected.record
+                    ? selected.record.hardwareVerified
+                      ? 'Hardware verified'
+                      : 'Hardware unverified'
+                    : null,
+                  selected.record?.lastSeenAt
+                    ? `Last seen ${selected.record.lastSeenAt}`
+                    : null,
                 ]
                   .filter(Boolean)
                   .join(' · ')}
           </p>
-          {selected.lastError &&
-          ((selected.kind === 'playstation' && !selected.reachable) ||
-            (selected.kind !== 'playstation' && !selected.engineRunning)) ? (
-            <p className="error">{selected.lastError}</p>
+          {selected.record?.lastError &&
+          ((selected.record.kind === 'playstation' && !selected.record.reachable) ||
+            (selected.record.kind !== 'playstation' &&
+              !selected.record.engineRunning)) ? (
+            <p className="error">{selected.record.lastError}</p>
           ) : null}
 
-          <form
-            className="field-row"
-            onSubmit={(event) => {
-              event.preventDefault()
-              void run(`rename-${selected.id}`, async () => {
-                const saved = await renameConsole(selected.id, nameDraft)
-                setNameDraft(saved.name)
-              })
-            }}
-          >
-            <input
-              className="field"
-              value={nameDraft}
-              onChange={(event) => setNameDraft(event.target.value)}
-              disabled={!runtime || busy !== null}
-              aria-label="Console name"
-              maxLength={32}
-            />
-            <button className="btn" type="submit" disabled={!runtime || busy !== null || nameDraft.trim() === ''}>
-              {busy === `rename-${selected.id}` ? 'Saving…' : 'Rename'}
-            </button>
-          </form>
+          {selected.record?.kind === 'playstation' &&
+          selected.record.linkState === 'linked' ? (
+            <div className="console-tile-actions">
+              <Link className="btn btn-small" to="/transfer">
+                Open Data Transfer
+              </Link>
+            </div>
+          ) : selected.record?.kind === 'playstation' ? (
+            <div className="console-tile-actions">
+              <button
+                className="btn btn-small"
+                type="button"
+                disabled={!runtime || busy !== null}
+                onClick={() => startPairing(selected.record!)}
+              >
+                Pair
+              </button>
+            </div>
+          ) : null}
 
-          {selected.kind !== 'playstation' ? (
-            <p className="muted">
-              {selected.environment === 'host-preview'
-                ? 'Host preview is a development process on this computer. It is not a hardware result.'
-                : 'Open the manager dashboard to run save jobs on this console. Pairing is only for a PlayStation.'}
-            </p>
-          ) : selected.linkState === 'linked' ? (
-            <div className="pair-panel">
-              <p className="muted">
-                This PS5 is paired on this computer
-                {selected.pairedAt ? ` · ${selected.pairedAt}` : ''}. Download and
-                upload saves from Data Transfer.
-              </p>
+          {selected.record ? (
+            <details className="manual-drawer">
+              <summary>Manage this console</summary>
+              <form
+                className="field-row"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  void run(`rename-${selected.record!.id}`, async () => {
+                    const saved = await renameConsole(selected.record!.id, draftName)
+                    setNameDraft(saved.name)
+                  })
+                }}
+              >
+                <input
+                  className="field"
+                  value={draftName}
+                  onChange={(event) => setNameDraft(event.target.value)}
+                  disabled={!runtime || busy !== null}
+                  aria-label="Console name"
+                  maxLength={32}
+                />
+                <button
+                  className="btn"
+                  type="submit"
+                  disabled={!runtime || busy !== null || draftName.trim() === ''}
+                >
+                  {busy === `rename-${selected.record.id}` ? 'Saving…' : 'Rename'}
+                </button>
+              </form>
               <div className="console-tile-actions">
+                {selected.record.kind === 'playstation' &&
+                selected.record.linkState === 'linked' ? (
+                  <button
+                    className="btn btn-small"
+                    type="button"
+                    disabled={!runtime || busy !== null}
+                    onClick={() =>
+                      void run(`unpair-${selected.record!.id}`, async () => {
+                        await unpairConsole(selected.record!.id)
+                      })
+                    }
+                  >
+                    {busy === `unpair-${selected.record.id}`
+                      ? 'Forgetting…'
+                      : 'Forget pairing'}
+                  </button>
+                ) : null}
                 <button
                   className="btn btn-small"
                   type="button"
                   disabled={!runtime || busy !== null}
                   onClick={() =>
-                    void run(`unpair-${selected.id}`, async () => {
-                      await unpairConsole(selected.id)
+                    void run(`forget-${selected.record!.id}`, async () => {
+                      await forgetConsole(selected.record!.id)
+                      setSelectedId(null)
+                      setNameDraft(null)
+                      if (pairingId === selected.record!.id) {
+                        setPairingId(null)
+                      }
                     })
                   }
                 >
-                  {busy === `unpair-${selected.id}` ? 'Forgetting…' : 'Forget pairing'}
+                  Forget this console
                 </button>
               </div>
-            </div>
-          ) : (
-            <div className="pair-panel">
-              <button
-                className="btn btn-small"
-                type="button"
-                disabled={!runtime || busy !== null}
-                onClick={() => startPairing(selected)}
-              >
-                Pair
-              </button>
-            </div>
-          )}
+            </details>
+          ) : null}
         </section>
-      ) : consoles.length > 0 ? (
-        <p className="muted">Select a console to pair a PS5 or open a manager.</p>
+      ) : null}
+
+      {workspaceLoading ? <Loading label="Checking the console manager." /> : null}
+      {selected?.workspace ? (
+        <ConsoleWork
+          key={selected.workspace.id}
+          selected={selected.workspace}
+          onRefresh={async () => {
+            await refresh()
+            await refreshWorkspace()
+          }}
+        />
+      ) : selected ? (
+        <p className="muted">
+          {selected.record?.kind === 'playstation' && !selected.workspace
+            ? selected.record.linkState === 'linked'
+              ? 'This PS5 is paired. Open Data Transfer to copy saves, or start Velocity Engine to browse saves and run jobs here.'
+              : 'This PlayStation is saved. Pair it for Data Transfer, or start Velocity Engine to browse saves and run jobs here.'
+            : 'Velocity Engine is not answering on this console yet.'}
+        </p>
       ) : null}
 
       {pairingConsole && pairingConsole.kind === 'playstation' && pairingConsole.linkState !== 'linked' ? (
@@ -473,7 +579,6 @@ export function ConsolesPage() {
           }}
         />
       ) : null}
-
     </div>
   )
 }

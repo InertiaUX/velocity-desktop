@@ -6,7 +6,7 @@ use super::settings::DesktopSettings;
 use crate::error::CoreError;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const CORE_API_VERSION: &str = "0.4.0";
+const CORE_API_VERSION: &str = "0.8.0";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
