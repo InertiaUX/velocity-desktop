@@ -793,6 +793,8 @@ a.btn {
   display: grid;
   place-items: center;
   padding: 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: rgba(0, 0, 0, 0.62);
 }
 
@@ -806,18 +808,24 @@ a.btn {
   padding: 20px;
 }
 
-.modal-wide {
-  width: min(640px, 100%);
-  max-height: calc(100dvh - 48px);
-  overflow: hidden;
-  grid-template-rows: minmax(0, 1fr) auto auto;
-}
-
+.modal-wide,
 .modal-download {
   width: min(640px, 100%);
-  max-height: calc(100dvh - 48px);
+  max-height: max(calc(100vh - 48px), 420px);
+  max-height: max(calc(100dvh - 48px), 420px);
   overflow: hidden;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-wide > *,
+.modal-download > * {
+  flex: none;
+}
+
+.modal-wide > .modal-scroll,
+.modal-download > .modal-scroll {
+  flex: 1 1 auto;
 }
 
 .modal-download-head {
@@ -873,6 +881,17 @@ a.btn {
 
 .modal-actions {
   justify-content: flex-end;
+}
+
+.modal-wide > .modal-actions,
+.modal-download > .modal-actions {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.modal-wide > .modal-actions .btn,
+.modal-download > .modal-actions .btn {
+  margin-top: 0;
 }
 
 .module-empty {

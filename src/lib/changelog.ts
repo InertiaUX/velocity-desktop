@@ -5,6 +5,13 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.1.7',
+    notes: [
+      'The Download save list scrolls inside the window, so every save can be reached on smaller screens.',
+      'Download all, Download selected, and Finish stay visible at the bottom of the Download window.',
+    ],
+  },
+  {
     version: '0.1.6',
     notes: [
       'Upload progress counts each save after its write finishes, including subset and out-of-order requests from the PS5.',

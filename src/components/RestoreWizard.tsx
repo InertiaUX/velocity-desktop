@@ -213,7 +213,7 @@ export function RestoreWizard({
           </div>
         )}
         {error ? <p className="error">{error}</p> : null}
-        <div className="modal-actions">
+        <div className="btn-row modal-actions">
           {!started ? (
             <button
               className="btn"
