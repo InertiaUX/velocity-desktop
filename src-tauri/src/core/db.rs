@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use crate::error::CoreError;
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 11;
 
 pub fn open(path: &Path) -> Result<Connection, CoreError> {
     let conn = Connection::open(path)?;
@@ -167,6 +167,39 @@ pub fn migrate(conn: &Connection) -> Result<(), CoreError> {
             BEGIN;
             ALTER TABLE consoles ADD COLUMN name_custom INTEGER NOT NULL DEFAULT 0;
             PRAGMA user_version = 9;
+            COMMIT;
+            ",
+        )?;
+    }
+    if version < 10 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS community_listings (
+                id TEXT PRIMARY KEY,
+                release_url TEXT NOT NULL UNIQUE,
+                title_id TEXT,
+                title_name TEXT NOT NULL,
+                save_name TEXT NOT NULL,
+                platform TEXT,
+                seal TEXT,
+                size INTEGER NOT NULL,
+                downloads INTEGER NOT NULL DEFAULT 0,
+                file_count INTEGER NOT NULL,
+                package TEXT NOT NULL,
+                listed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+            PRAGMA user_version = 10;
+            COMMIT;
+            ",
+        )?;
+    }
+    if version < 11 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            ALTER TABLE community_listings ADD COLUMN description TEXT;
+            PRAGMA user_version = 11;
             COMMIT;
             ",
         )?;

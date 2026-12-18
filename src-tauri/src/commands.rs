@@ -1,17 +1,25 @@
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::core::CoreState;
 use crate::core::accounts::{self, PsnAccount};
 use crate::core::activity::{self, ActivityEvent};
+use crate::core::console_desk::{self, ConsoleWorkspace, WorkspaceConsole};
 use crate::core::consoles::{self, ConsoleRecord};
 use crate::core::db;
 use crate::core::discover;
 use crate::core::library::{self, LibrarySave};
+use crate::core::modules::{self, InstalledModule, ModuleInspect, ModulesFolder};
 use crate::core::backup::{self, BackupRun, BackupStatus};
+use crate::core::community::{
+    self, CommunityDownloadStatus, CommunityInspect, CommunityListing, SharePackage,
+};
+use crate::core::github_auth::{self, GithubAccount, GithubDeviceStart, GithubDeviceStatus};
+use crate::core::github_share::GithubShareStatus;
 use crate::core::paths;
 use crate::core::restore::RestoreStatus;
 use crate::core::save_jobs::{self, SaveJob, SaveJobRequest};
 use crate::core::pairing::{self, PairingStatus};
+use crate::core::payload_send::{self, EnginePayloadInfo, EnginePayloadStatus, EngineSendResult};
 use crate::core::playstation;
 use crate::core::settings::{self, DesktopSettings};
 use crate::core::status::{self, CoreStatus};
@@ -558,9 +566,313 @@ pub fn save_job_result(
     save_jobs::save_output_to(&conn, id, &dest)
 }
 
+fn require_community(state: &CoreState) -> Result<(), String> {
+    modules::require_installed(
+        &state.paths.modules_dir,
+        modules::COMMUNITY_ID,
+        "Install the Community module from Settings.",
+    )
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn inspect_community_save(
+    state: State<'_, CoreState>,
+    path: String,
+) -> Result<CommunityInspect, String> {
+    require_community(&state)?;
+    tauri::async_runtime::spawn_blocking(move || community::inspect_save(&path).map_err(String::from))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn prepare_community_share(
+    state: State<'_, CoreState>,
+    path: String,
+    title_name: Option<String>,
+    description: String,
+) -> Result<SharePackage, String> {
+    require_community(&state)?;
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        community::prepare_share(
+            &data_dir,
+            &path,
+            community::ShareDetails {
+                title_name,
+                description,
+            },
+        )
+        .map_err(String::from)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub fn github_account() -> Result<GithubAccount, String> {
+    github_auth::account().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn start_github_connect() -> Result<GithubDeviceStart, String> {
+    github_auth::start_device_flow().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn github_connect_status() -> Result<GithubDeviceStatus, String> {
+    github_auth::device_status().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn disconnect_github() -> Result<GithubAccount, String> {
+    github_auth::disconnect().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn start_github_share(
+    state: State<'_, CoreState>,
+    path: String,
+    title_name: Option<String>,
+    description: String,
+) -> Result<GithubShareStatus, String> {
+    require_community(&state)?;
+    state
+        .github_share
+        .start(
+            state.paths.data_dir.clone(),
+            path,
+            title_name,
+            description,
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn github_share_status(state: State<'_, CoreState>) -> Result<GithubShareStatus, String> {
+    require_community(&state)?;
+    state.github_share.status().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn cancel_github_share(state: State<'_, CoreState>) -> Result<GithubShareStatus, String> {
+    require_community(&state)?;
+    state.github_share.cancel().map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_community_saves(state: State<'_, CoreState>) -> Result<Vec<CommunityListing>, String> {
+    require_community(&state)?;
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        community::list_saves(&conn).map_err(String::from)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn verify_community_release(
+    state: State<'_, CoreState>,
+    url: String,
+) -> Result<CommunityListing, String> {
+    require_community(&state)?;
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        let mut listing = community::verify_release(&conn, &url).map_err(String::from)?;
+        listing.issue_url = Some(community::listing_issue_url(&listing));
+        Ok(listing)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub fn start_community_download(
+    state: State<'_, CoreState>,
+    url: String,
+) -> Result<CommunityDownloadStatus, String> {
+    require_community(&state)?;
+    state
+        .community
+        .start(
+            state.paths.db_path.clone(),
+            state.paths.data_dir.clone(),
+            url,
+        )
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn community_download_status(
+    state: State<'_, CoreState>,
+) -> Result<CommunityDownloadStatus, String> {
+    require_community(&state)?;
+    state.community.status().map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn cancel_community_download(
+    state: State<'_, CoreState>,
+    generation: Option<u64>,
+) -> Result<CommunityDownloadStatus, String> {
+    require_community(&state)?;
+    state.community.cancel(generation).map_err(Into::into)
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsbAccount {
     pub hint: String,
     pub hex: String,
+}
+
+#[tauri::command]
+pub async fn console_workspace(state: State<'_, CoreState>) -> Result<ConsoleWorkspace, String> {
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        console_desk::workspace(&conn).map_err(String::from)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn stop_console_payload(
+    state: State<'_, CoreState>,
+    id: String,
+) -> Result<WorkspaceConsole, String> {
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        let stopped = console_desk::stop_payload(&conn, &id).map_err(String::from)?;
+        let _ = activity::record(
+            &conn,
+            "console",
+            &format!("Asked Velocity Engine on {} to stop.", stopped.address),
+        );
+        Ok(stopped)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn engine_payload_status(
+    state: State<'_, CoreState>,
+) -> Result<EnginePayloadStatus, String> {
+    let db_path = state.paths.db_path.clone();
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        payload_send::status(&conn, &data_dir).map_err(String::from)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn fetch_latest_engine_payload(
+    state: State<'_, CoreState>,
+) -> Result<EnginePayloadInfo, String> {
+    let db_path = state.paths.db_path.clone();
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        let latest = payload_send::fetch_latest(&data_dir).map_err(String::from)?;
+        let _ = activity::record(
+            &conn,
+            "payload",
+            &format!(
+                "Cached the latest Velocity Engine payload {}.",
+                latest.version.as_deref().unwrap_or("release")
+            ),
+        );
+        Ok(latest)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub async fn send_engine_payload(
+    state: State<'_, CoreState>,
+    id: String,
+    source: String,
+) -> Result<EngineSendResult, String> {
+    let db_path = state.paths.db_path.clone();
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        let sent = payload_send::send(&conn, &data_dir, &id, &source).map_err(String::from)?;
+        let _ = activity::record(
+            &conn,
+            "payload",
+            &format!(
+                "Sent {} to {}. A new manager instance answered on port {}.",
+                sent.payload_name, sent.address, sent.manager_port
+            ),
+        );
+        Ok(sent)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub fn modules_folder(state: State<'_, CoreState>) -> Result<ModulesFolder, String> {
+    modules::folder(&state.paths.modules_dir).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn community_module_source(app: AppHandle) -> Result<Option<String>, String> {
+    Ok(modules::community_source_dir(&app).map(|path| paths::path_to_string(&path)))
+}
+
+#[tauri::command]
+pub fn inspect_module_folder(
+    state: State<'_, CoreState>,
+    path: String,
+) -> Result<ModuleInspect, String> {
+    modules::inspect_folder(&state.paths.modules_dir, &path).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn install_module_folder(
+    state: State<'_, CoreState>,
+    path: String,
+    accepted_third_party_warning: bool,
+) -> Result<InstalledModule, String> {
+    let installed = modules::install_folder(
+        &state.paths.modules_dir,
+        &path,
+        accepted_third_party_warning,
+    )
+    .map_err(String::from)?;
+    if let Ok(conn) = state.db.lock() {
+        let kind = if installed.third_party {
+            "Installed a third-party module"
+        } else {
+            "Installed a module"
+        };
+        let _ = activity::record(
+            &conn,
+            "modules",
+            &format!("{kind}: {}.", installed.name),
+        );
+    }
+    Ok(installed)
+}
+
+#[tauri::command]
+pub fn uninstall_module(state: State<'_, CoreState>, id: String) -> Result<ModulesFolder, String> {
+    modules::uninstall(&state.paths.modules_dir, &id).map_err(String::from)?;
+    if let Ok(conn) = state.db.lock() {
+        let _ = activity::record(&conn, "modules", &format!("Removed module {id}."));
+    }
+    modules::folder(&state.paths.modules_dir).map_err(Into::into)
 }

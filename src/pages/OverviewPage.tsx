@@ -4,7 +4,7 @@ import { PathLink } from '../components/PathLink'
 import { useDesktop } from '../state/context'
 
 export function OverviewPage() {
-  const { ready, error, status } = useDesktop()
+  const { ready, error, status, communityEnabled } = useDesktop()
 
   if (!ready) {
     return <Loading label="Starting Velocity Desktop." />
@@ -16,7 +16,11 @@ export function OverviewPage() {
         <h1>Overview</h1>
         <p className="muted">
           Saved consoles on this computer, plus saves found in the library
-          folder. Download and upload saves from Data Transfer.
+          folder.{communityEnabled
+            ? ' Community is an experimental module for shared PlayStation saves.'
+            : ''}{' '}
+          Open a console for saves, jobs, and payload status. Download and
+          upload saves from Data Transfer.
         </p>
       </header>
       {error ? <p className="error">{error}</p> : null}

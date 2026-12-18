@@ -14,6 +14,7 @@ const PAIRING_API_URL: &str = "pairing_api_url";
 const PAIRING_API_TOKEN: &str = "pairing_api_token";
 const AUTO_UPDATE: &str = "auto_update";
 const PAIRING_HOST_NAME: &str = "pairing_host_name";
+const PAYLOAD_PATH: &str = "payload_path";
 pub const DEFAULT_PAIRING_API_URL: &str = "https://api.vty.dev";
 pub const DEFAULT_PAIRING_HOST_NAME: &str = "Velocity Pairing";
 
@@ -36,6 +37,10 @@ pub struct DesktopSettings {
     /// When omitted, a settings save leaves the stored name alone.
     #[serde(default)]
     pub pairing_host_name: Option<String>,
+    /// Folder of payload files on this computer.
+    /// When omitted, a settings save leaves the stored folder alone.
+    #[serde(default)]
+    pub payload_path: Option<String>,
 }
 
 pub fn load(conn: &Connection) -> Result<DesktopSettings, CoreError> {
@@ -51,6 +56,7 @@ pub fn load(conn: &Connection) -> Result<DesktopSettings, CoreError> {
         ),
         auto_update: Some(auto_update_enabled(conn)?),
         pairing_host_name: Some(pairing_host_name(conn)?),
+        payload_path: get(conn, PAYLOAD_PATH)?,
     })
 }
 
@@ -137,6 +143,16 @@ pub fn update(conn: &Connection, incoming: DesktopSettings) -> Result<DesktopSet
         Some(path) => set(
             conn,
             BACKUP_PATH,
+            &path_to_string(&require_existing_dir(path)?),
+        )?,
+        None => {}
+    }
+
+    match incoming.payload_path.as_deref() {
+        Some(path) if path.trim().is_empty() => clear(conn, PAYLOAD_PATH)?,
+        Some(path) => set(
+            conn,
+            PAYLOAD_PATH,
             &path_to_string(&require_existing_dir(path)?),
         )?,
         None => {}

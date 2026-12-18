@@ -10,6 +10,7 @@ use super::playstation;
 use super::probe;
 use super::settings;
 use super::sfo;
+use super::title_catalog;
 use crate::error::CoreError;
 
 const MAX_DEPTH: usize = 8;
@@ -131,11 +132,11 @@ fn walk(
     Ok(())
 }
 
-fn is_save_tree(dir: &Path) -> bool {
+pub(crate) fn is_save_tree(dir: &Path) -> bool {
     find_sfo(dir).is_some() || dir.join("sce_sys").is_dir()
 }
 
-fn is_save_image(path: &Path) -> bool {
+pub(crate) fn is_save_image(path: &Path) -> bool {
     let name = path
         .file_name()
         .map(|value| value.to_string_lossy().to_ascii_lowercase())
@@ -251,22 +252,28 @@ fn title_name_from(doc: Option<&sfo::SfoDocument>, title_id: Option<&str>, path:
     for key in ["TITLE", "MAINTITLE", "SUBTITLE"] {
         if let Some(value) = doc.and_then(|doc| doc.get(key)) {
             if is_readable_name(value) {
-                return value.to_string();
+                return title_catalog::display_name(title_id, value);
             }
         }
     }
     if let Some(raw) = doc.and_then(|doc| doc.raw("PARAMS")) {
         if let Some(name) = readable_ascii_name(raw) {
-            return name;
+            return title_catalog::display_name(title_id, &name);
         }
     }
-    title_id
-        .map(str::to_string)
-        .or_else(|| {
-            path.file_name()
-                .map(|value| value.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "Save".into())
+    if let Some(name) = title_id.and_then(title_catalog::lookup_name) {
+        return name.to_string();
+    }
+    title_catalog::display_name(
+        title_id,
+        &title_id
+            .map(str::to_string)
+            .or_else(|| {
+                path.file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Save".into()),
+    )
 }
 
 fn save_name_from(doc: Option<&sfo::SfoDocument>, dir: &Path) -> String {
@@ -341,7 +348,7 @@ fn ancestor_title_id(path: &Path) -> Option<String> {
     None
 }
 
-fn find_sfo(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_sfo(dir: &Path) -> Option<PathBuf> {
     for candidate in [
         dir.join("sce_sys").join("param.sfo"),
         dir.join("sce_sys").join("PARAM.SFO"),
@@ -355,7 +362,21 @@ fn find_sfo(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn cover_from_dir(dir: &Path) -> Option<String> {
+pub(crate) fn cover_file_from_dir(dir: &Path) -> Option<PathBuf> {
+    for candidate in [
+        dir.join("sce_sys").join("icon0.png"),
+        dir.join("sce_sys").join("ICON0.PNG"),
+        dir.join("icon0.png"),
+        dir.join("sce_sys").join("icon1.png"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn cover_from_dir(dir: &Path) -> Option<String> {
     for candidate in [
         dir.join("sce_sys").join("icon0.png"),
         dir.join("sce_sys").join("ICON0.PNG"),
@@ -367,6 +388,14 @@ fn cover_from_dir(dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+pub(crate) fn cover_data_url_from_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_COVER_BYTES {
+        return None;
+    }
+    let mime = image_mime(bytes)?;
+    Some(format!("data:{mime};base64,{}", b64(bytes)))
 }
 
 fn cover_data_url(path: &Path) -> Option<String> {
@@ -537,6 +566,36 @@ fn b64(data: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Inspect a dropped file or folder. A nested save is used when the drop
+/// holds one PlayStation save. Anything else is rejected.
+pub fn inspect_dropped(path: &str) -> Result<LibrarySave, CoreError> {
+    let src = Path::new(path)
+        .canonicalize()
+        .map_err(|_| CoreError::InvalidSetting("That save could not be opened.".into()))?;
+    if src.is_file() && is_save_image(&src) {
+        let root = src.parent().unwrap_or(src.as_path());
+        return save_from_image(root, &src);
+    }
+    if src.is_dir() && is_save_tree(&src) {
+        return save_from_tree(src.parent().unwrap_or(src.as_path()), &src);
+    }
+    if src.is_dir() {
+        let mut found = Vec::new();
+        walk(&src, &src, 0, &mut found)?;
+        if found.len() == 1 {
+            return Ok(found.remove(0));
+        }
+        if found.len() > 1 {
+            return Err(CoreError::InvalidSetting(
+                "That folder has more than one save. Choose one save to share.".into(),
+            ));
+        }
+    }
+    Err(CoreError::InvalidSetting(
+        "That is not a PlayStation save.".into(),
+    ))
 }
 
 pub fn import_save(conn: &Connection, source: &str) -> Result<String, CoreError> {

@@ -72,7 +72,31 @@ pub fn run() {
             commands::start_save_job,
             commands::list_save_jobs,
             commands::cancel_save_job,
-            commands::save_job_result
+            commands::save_job_result,
+            commands::inspect_community_save,
+            commands::prepare_community_share,
+            commands::github_account,
+            commands::start_github_connect,
+            commands::github_connect_status,
+            commands::disconnect_github,
+            commands::start_github_share,
+            commands::github_share_status,
+            commands::cancel_github_share,
+            commands::list_community_saves,
+            commands::verify_community_release,
+            commands::start_community_download,
+            commands::community_download_status,
+            commands::cancel_community_download,
+            commands::console_workspace,
+            commands::stop_console_payload,
+            commands::engine_payload_status,
+            commands::fetch_latest_engine_payload,
+            commands::send_engine_payload,
+            commands::modules_folder,
+            commands::community_module_source,
+            commands::inspect_module_folder,
+            commands::install_module_folder,
+            commands::uninstall_module
         ])
         .run(tauri::generate_context!())
         .expect("error while running Velocity Desktop");

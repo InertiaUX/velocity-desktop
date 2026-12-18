@@ -106,6 +106,28 @@ pub fn patch_account_id(bytes: &mut [u8], account_id: &str) -> Result<(), String
     patch_text_field(bytes, "ACCOUNT_ID", account_id)
 }
 
+pub fn account_id_present(bytes: &[u8]) -> bool {
+    let Ok(field) = find_field(bytes, "ACCOUNT_ID") else {
+        return false;
+    };
+    bytes
+        .get(field.data..field.data + field.capacity.min(field.data_len.max(1)))
+        .is_some_and(|raw| raw.iter().any(|byte| *byte != 0))
+}
+
+/// Clear ACCOUNT_ID so a shared save does not keep the uploader's account.
+pub fn clear_account_id(bytes: &mut [u8]) -> Result<(), String> {
+    let field = match find_field(bytes, "ACCOUNT_ID") {
+        Ok(field) => field,
+        Err(_) => return Ok(()),
+    };
+    bytes[field.data..field.data + field.capacity].fill(0);
+    if field.data_len != 0 {
+        write_u32(bytes, field.index + 4, 0);
+    }
+    Ok(())
+}
+
 pub fn patch_text(bytes: &mut [u8], key: &str, value: &str) -> Result<(), String> {
     patch_text_field(bytes, key, value)
 }
@@ -323,6 +345,10 @@ mod tests {
         patch_account_id(&mut bytes, "0123456789abcdef").expect("patch");
         let field = find_field(&bytes, "ACCOUNT_ID").expect("field");
         assert_eq!(&bytes[field.data..field.data + 8], &[0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01]);
+        assert!(account_id_present(&bytes));
+        clear_account_id(&mut bytes).expect("clear");
+        assert!(!account_id_present(&bytes));
+        assert!(bytes[field.data..field.data + 8].iter().all(|byte| *byte == 0));
     }
 
     fn sony_sfo(key: &str, value: &[u8], format: u16) -> Vec<u8> {

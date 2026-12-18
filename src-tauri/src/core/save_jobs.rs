@@ -596,9 +596,6 @@ fn manager_candidates(conn: &Connection) -> Result<Vec<(String, Ipv4Addr, u16)>,
         if console.kind == "playstation" || !console.engine_running {
             continue;
         }
-        if console.environment.as_deref() == Some("host-preview") {
-            continue;
-        }
         let Ok(ip) = console.address.parse::<Ipv4Addr>() else {
             continue;
         };

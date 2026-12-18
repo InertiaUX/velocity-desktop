@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   getCoreStatus,
+  getModulesFolder,
   isDesktopRuntime,
   listActivity,
   listConsoles,
@@ -11,6 +12,7 @@ import type {
   ConsoleRecord,
   CoreStatus,
   DesktopSettings,
+  ModulesFolder,
 } from '../lib/types'
 import { checkForUpdate } from '../lib/updates'
 import { DesktopContext } from './context'
@@ -25,20 +27,30 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<CoreStatus | null>(null)
   const [activity, setActivity] = useState<ActivityEvent[]>([])
   const [consoles, setConsoles] = useState<ConsoleRecord[]>([])
+  const [modules, setModules] = useState<ModulesFolder | null>(null)
   const updateChecked = useRef(false)
+
+  const refreshModules = useCallback(async () => {
+    if (!runtime) {
+      return
+    }
+    setModules(await getModulesFolder())
+  }, [runtime])
 
   const refresh = useCallback(async () => {
     if (!runtime) {
       return
     }
-    const [nextStatus, nextActivity, nextConsoles] = await Promise.all([
+    const [nextStatus, nextActivity, nextConsoles, nextModules] = await Promise.all([
       getCoreStatus(),
       listActivity(),
       listConsoles(),
+      getModulesFolder(),
     ])
     setStatus(nextStatus)
     setActivity(nextActivity)
     setConsoles(nextConsoles)
+    setModules(nextModules)
     setError(null)
     setReady(true)
   }, [runtime])
@@ -61,10 +73,11 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
 
     void (async () => {
       try {
-        const [nextStatus, nextActivity, nextConsoles] = await Promise.all([
+        const [nextStatus, nextActivity, nextConsoles, nextModules] = await Promise.all([
           getCoreStatus(),
           listActivity(),
           listConsoles(),
+          getModulesFolder(),
         ])
         if (cancelled) {
           return
@@ -72,6 +85,7 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
         setStatus(nextStatus)
         setActivity(nextActivity)
         setConsoles(nextConsoles)
+        setModules(nextModules)
         setError(null)
       } catch (err) {
         if (!cancelled) {
@@ -115,6 +129,10 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
     }
   }, [runtime, refresh])
 
+  const communityEnabled = Boolean(
+    modules?.modules.some((item) => item.id === 'community'),
+  )
+
   const value = useMemo(
     () => ({
       ready,
@@ -123,10 +141,25 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
       status,
       activity,
       consoles,
+      modules,
+      communityEnabled,
       refresh,
+      refreshModules,
       saveSettings,
     }),
-    [ready, runtime, error, status, activity, consoles, refresh, saveSettings],
+    [
+      ready,
+      runtime,
+      error,
+      status,
+      activity,
+      consoles,
+      modules,
+      communityEnabled,
+      refresh,
+      refreshModules,
+      saveSettings,
+    ],
   )
 
   return <DesktopContext.Provider value={value}>{children}</DesktopContext.Provider>

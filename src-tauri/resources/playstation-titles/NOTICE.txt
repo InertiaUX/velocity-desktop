@@ -1,0 +1,9 @@
+PlayStation title names in title-names.json are derived from
+https://github.com/andshrew/PlayStation-Titles
+pinned commit f668cc502a86d57399bbe65813ede03f8b8e181b.
+
+That project is MIT licensed. See LICENSE in this folder.
+Copyright (c) 2022 andshrew
+
+Velocity keeps a compact title-id to display-name map for offline lookup.
+Game artwork is not included.
