@@ -190,7 +190,7 @@ export function RestoreWizard({
               </li>
               <li
                 className={
-                  (status?.totalEntries ?? 0) > 0 || done ? 'is-done' : 'is-waiting'
+                  (status?.completedEntries ?? 0) > 0 ? 'is-done' : 'is-waiting'
                 }
               >
                 <span>
@@ -198,10 +198,10 @@ export function RestoreWizard({
                     ? `${status?.completedEntries ?? 0}/${status?.totalEntries ?? 0}`
                     : 'Waiting'}
                 </span>
-                Saves
+                Saves sent
               </li>
               <li className={done && !status?.error ? 'is-done' : 'is-waiting'}>
-                <span>{done && !status?.error ? 'Done' : 'Open'}</span>
+                <span>{status?.error ? 'Stopped' : done ? 'Check PS5' : 'Open'}</span>
                 Result
               </li>
             </ul>
