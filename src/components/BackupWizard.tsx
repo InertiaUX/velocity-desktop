@@ -492,7 +492,7 @@ export function BackupWizard({
           ) : null}
           {error ? <p className="error">{error}</p> : null}
         </div>
-        <div className="modal-actions">
+        <div className="btn-row modal-actions">
           {readyPrompt ? (
             <>
               <button className="btn" type="button" onClick={onClose} disabled={sending}>
