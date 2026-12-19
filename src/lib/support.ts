@@ -2,6 +2,7 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 import { isDesktopRuntime } from './core'
 
 const ISSUE_URL = 'https://github.com/InertiaUX/velocity-desktop/issues/new'
+const DONATION_URL = 'https://www.paypal.com/donate/?hosted_button_id=VF2N6SCHNHNTG'
 
 export function issueUrl(version: string): string {
   const body = [
@@ -28,4 +29,12 @@ export async function reportIssue(version: string): Promise<void> {
     return
   }
   await openUrl(url)
+}
+
+export async function donateToVelocity(): Promise<void> {
+  if (!isDesktopRuntime()) {
+    window.open(DONATION_URL, '_blank', 'noopener')
+    return
+  }
+  await openUrl(DONATION_URL)
 }

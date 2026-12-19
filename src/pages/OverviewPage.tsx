@@ -1,10 +1,89 @@
+import { useState } from 'react'
+import { useNavigate } from 'react-router'
+import { GameSavesModal } from '../components/GameSavesModal'
 import { EmptyState } from '../components/EmptyState'
 import { Loading } from '../components/Loading'
 import { PathLink } from '../components/PathLink'
+import { importLibrarySave, listLibrary, pickFile, pickFolder } from '../lib/core'
+import { groupByGame } from '../lib/library'
+import type { LibrarySave } from '../lib/types'
 import { useDesktop } from '../state/context'
 
+type QuickTask = 'encrypt' | 'decrypt' | 'resign'
+
+type QuickTaskSave = {
+  action: QuickTask
+  game: ReturnType<typeof groupByGame>[number]
+  save: LibrarySave
+}
+
+function parentPath(path: string): string | null {
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  return slash > 0 ? path.slice(0, slash) : null
+}
+
+function samePath(left: string, right: string): boolean {
+  const normalize = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\/private/, '')
+  return normalize(left) === normalize(right)
+}
+
 export function OverviewPage() {
-  const { ready, error, status, communityEnabled } = useDesktop()
+  const { ready, error, runtime, status, communityEnabled } = useDesktop()
+  const navigate = useNavigate()
+  const [quickTask, setQuickTask] = useState<QuickTask | null>(null)
+  const [quickTaskSave, setQuickTaskSave] = useState<QuickTaskSave | null>(null)
+  const [quickTaskError, setQuickTaskError] = useState<string | null>(null)
+  const [quickTaskBusy, setQuickTaskBusy] = useState(false)
+
+  async function chooseQuickTaskSource(kind: 'file' | 'folder') {
+    if (!quickTask || !runtime || quickTaskBusy) {
+      return
+    }
+    if (!status?.settings.libraryPath) {
+      setQuickTaskError('Choose a library folder in Settings before using Quick Tasks.')
+      return
+    }
+    setQuickTaskBusy(true)
+    setQuickTaskError(null)
+    try {
+      const selected = kind === 'file'
+        ? await pickFile(`Choose a save file to ${quickTask === 'resign' ? 're-sign' : quickTask}`)
+        : await pickFolder(`Choose a save folder to ${quickTask === 'resign' ? 're-sign' : quickTask}`)
+      if (!selected) {
+        return
+      }
+      let sourcePath = selected
+      if (
+        kind === 'file' &&
+        (quickTask === 'encrypt' || quickTask === 'resign') &&
+        selected.toLowerCase().endsWith('.decrypted')
+      ) {
+        sourcePath = parentPath(selected) ?? selected
+      }
+      const importedPath = await importLibrarySave(sourcePath)
+      const saves = await listLibrary()
+      const save = saves.find((item) => samePath(item.path, importedPath))
+      if (!save) {
+        throw new Error('Velocity could not identify a save at that location. Choose a save image or a folder containing one save.')
+      }
+      if (quickTask === 'encrypt' && save.seal === 'encrypted') {
+        throw new Error('That save is already encrypted. Choose a decrypted save to encrypt.')
+      }
+      if (quickTask === 'decrypt' && save.seal === 'decrypted') {
+        throw new Error('That save is already decrypted. Choose an encrypted save to decrypt.')
+      }
+      const game = groupByGame([save])[0]
+      if (!game) {
+        throw new Error('Velocity could not identify that save. Choose a save image or save folder.')
+      }
+      setQuickTaskSave({ action: quickTask, game, save })
+      setQuickTask(null)
+    } catch (err) {
+      setQuickTaskError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setQuickTaskBusy(false)
+    }
+  }
 
   if (!ready) {
     return <Loading label="Starting Velocity Desktop." />
@@ -42,6 +121,23 @@ export function OverviewPage() {
           <p className="stat-value">{status?.backupCount ?? 0}</p>
         </article>
       </div>
+      <section className="panel">
+        <h2>Quick Tasks</h2>
+        <p className="muted">
+          Pick a task, then choose a save file or folder. Velocity adds the save to your library if needed.
+        </p>
+        <div className="btn-row">
+          <button className="btn" type="button" disabled={!runtime} onClick={() => { setQuickTask('encrypt'); setQuickTaskError(null) }}>
+            Encrypt
+          </button>
+          <button className="btn" type="button" disabled={!runtime} onClick={() => { setQuickTask('decrypt'); setQuickTaskError(null) }}>
+            Decrypt
+          </button>
+          <button className="btn" type="button" disabled={!runtime} onClick={() => { setQuickTask('resign'); setQuickTaskError(null) }}>
+            Re-sign
+          </button>
+        </div>
+      </section>
       <section className="panel">
         <h2>Worker</h2>
         <p className="muted">
@@ -87,6 +183,49 @@ export function OverviewPage() {
         title="Nothing imported yet"
         body="Choose a library folder in Settings, then import saves from files or a connected console."
       />
+      {quickTask ? (
+        <div className="modal-backdrop" role="presentation" onClick={() => setQuickTask(null)}>
+          <section className="modal" role="dialog" aria-modal="true" aria-labelledby="quick-task-title" onClick={(event) => event.stopPropagation()}>
+            <p className="modal-step">Quick Tasks</p>
+            <h2 id="quick-task-title">{quickTask === 'resign' ? 'Re-sign a save' : `${quickTask[0].toUpperCase()}${quickTask.slice(1)} a save`}</h2>
+            <p className="muted">
+              Choose a save file or its folder. For decrypted saves, choose the folder when possible so PARAM.SFO and the other save files stay together.
+            </p>
+            {!status?.settings.libraryPath ? (
+              <p className="error">Choose a library folder before running a Quick Task.</p>
+            ) : (
+              <div className="btn-row">
+                <button className="btn" type="button" disabled={quickTaskBusy} onClick={() => void chooseQuickTaskSource('file')}>
+                  Choose a file
+                </button>
+                <button className="btn" type="button" disabled={quickTaskBusy} onClick={() => void chooseQuickTaskSource('folder')}>
+                  Choose a folder
+                </button>
+              </div>
+            )}
+            {quickTaskBusy ? <Loading label="Preparing the selected save." /> : null}
+            {quickTaskError ? <p className="error">{quickTaskError}</p> : null}
+            {!status?.settings.libraryPath ? (
+              <button className="btn" type="button" onClick={() => { setQuickTask(null); navigate('/settings') }}>
+                Open Settings
+              </button>
+            ) : null}
+            <div className="btn-row modal-actions">
+              <button className="btn" type="button" disabled={quickTaskBusy} onClick={() => setQuickTask(null)}>Close</button>
+            </div>
+          </section>
+        </div>
+      ) : null}
+      {quickTaskSave ? (
+        <GameSavesModal
+          key={`${quickTaskSave.save.id}-${quickTaskSave.action}`}
+          game={quickTaskSave.game}
+          runtime={Boolean(runtime)}
+          initialSaves={[quickTaskSave.save]}
+          initialAction={quickTaskSave.action}
+          onClose={() => setQuickTaskSave(null)}
+        />
+      ) : null}
     </div>
   )
 }

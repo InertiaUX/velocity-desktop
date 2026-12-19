@@ -37,6 +37,7 @@ export function DataTransferPage() {
   const [downloadOpen, setDownloadOpen] = useState(false)
   const [uploadPath, setUploadPath] = useState<string | null>(null)
   const [uploadOpen, setUploadOpen] = useState(false)
+  const [uploadMode, setUploadMode] = useState<'backup' | 'single-save'>('backup')
   const [freeBytes, setFreeBytes] = useState<number | null>(null)
   const queryKey = `${runtime}:${status?.backupCount ?? 0}`
   const [seenQuery, setSeenQuery] = useState(queryKey)
@@ -179,8 +180,9 @@ export function DataTransferPage() {
       </section>
 
       {flow && chosen ? (
-        <section className="panel">
-          <h2>{flow === 'download' ? 'Download' : 'Upload'}</h2>
+        <div className="modal-backdrop" role="presentation" onClick={() => setFlow(null)}>
+        <section className="modal" role="dialog" aria-modal="true" aria-labelledby="transfer-flow-title" onClick={(event) => event.stopPropagation()}>
+          <h2 id="transfer-flow-title">{flow === 'download' ? 'Download' : 'Upload'}</h2>
           <label className="field">
             PlayStation
             <select
@@ -221,7 +223,7 @@ export function DataTransferPage() {
                 className="btn"
                 type="button"
                 disabled={!runtime || !backupPath || freeBytes === 0}
-                onClick={() => setDownloadOpen(true)}
+                onClick={() => { setFlow(null); setDownloadOpen(true) }}
               >
                 Start download
               </button>
@@ -229,16 +231,43 @@ export function DataTransferPage() {
           ) : (
             <>
               <p className="muted">
-                Keep another backup before uploading. On {chosen.name}, open
-                Settings, System, System Software, Data Transfer, and select{' '}
-                {computerName}.
+                On {chosen.name}, open Settings, System, System Software, Data Transfer, and select {computerName}. You can upload a finished backup or choose one save from your finished backups. Velocity shows the save replacement warning before anything is sent.
               </p>
-              <button className="btn" type="button" disabled={!runtime} onClick={() => setUploadOpen(true)}>
-                Choose a backup
-              </button>
+              <div className="btn-row">
+                <button
+                  className="btn"
+                  type="button"
+                  disabled={!runtime}
+                  onClick={() => {
+                    setFlow(null)
+                    setUploadPath(null)
+                    setUploadMode('backup')
+                    setUploadOpen(true)
+                  }}
+                >
+                  Choose a backup
+                </button>
+                <button
+                  className="btn"
+                  type="button"
+                  disabled={!runtime || !runs.some((run) => run.hasManifest && run.saves.length > 0)}
+                  onClick={() => {
+                    setFlow(null)
+                    setUploadPath(null)
+                    setUploadMode('single-save')
+                    setUploadOpen(true)
+                  }}
+                >
+                  Choose one save
+                </button>
+              </div>
             </>
           )}
+          <div className="btn-row modal-actions">
+            <button className="btn" type="button" onClick={() => setFlow(null)}>Close</button>
+          </div>
         </section>
+        </div>
       ) : null}
 
       <section className="panel">
@@ -297,13 +326,14 @@ export function DataTransferPage() {
                     type="button"
                     disabled={!runtime || paired.length === 0}
                     onClick={() => {
-                      setFlow('upload')
+                      setFlow(null)
                       setConsoleId(
                         paired.find((console) => console.id === run.consoleId)?.id ??
                           paired[0]?.id ??
                           null,
                       )
                       setUploadPath(run.path)
+                      setUploadMode('backup')
                       setUploadOpen(true)
                     }}
                   >
@@ -338,11 +368,12 @@ export function DataTransferPage() {
       ) : null}
       {uploadOpen && chosen ? (
         <RestoreWizard
-          key={`${chosen.id}-${uploadPath ?? 'pick'}`}
+          key={`${chosen.id}-${uploadPath ?? 'pick'}-${uploadMode}`}
           console={chosen}
           computerName={computerName}
           runtime={Boolean(runtime)}
           initialPath={uploadPath}
+          selectionMode={uploadMode}
           onClose={() => {
             setUploadOpen(false)
             setUploadPath(null)

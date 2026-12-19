@@ -36,6 +36,9 @@ pub struct LibrarySave {
     pub seal: Option<String>,
     /// File creation time in unix seconds, or the modified time when creation is unavailable.
     pub created_at: Option<i64>,
+    pub progress_percent: Option<u8>,
+    pub progress_chapter: Option<u8>,
+    pub save_description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,6 +164,12 @@ fn save_from_tree(root: &Path, dir: &Path) -> Result<LibrarySave, CoreError> {
     let title_id = title_id_from(doc.as_ref(), sfo_bytes.as_deref(), dir);
     let title_name = title_name_from(doc.as_ref(), title_id.as_deref(), dir);
     let save_name = save_name_from(doc.as_ref(), dir);
+    let (progress_percent, progress_chapter) = gta_progress(dir, title_id.as_deref(), doc.as_ref());
+    let save_description = doc.as_ref()
+        .and_then(|doc| doc.get("SUBTITLE").or_else(|| doc.get("DETAIL")))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     let cover = cover_from_dir(dir);
     Ok(LibrarySave {
         id: path_id(root, dir),
@@ -174,6 +183,9 @@ fn save_from_tree(root: &Path, dir: &Path) -> Result<LibrarySave, CoreError> {
         account_id: folder_account_id(dir),
         seal: seal_from_sfo(sfo_bytes.as_deref()),
         created_at: created_at(dir),
+        progress_percent,
+        progress_chapter,
+        save_description,
     })
 }
 
@@ -195,7 +207,43 @@ fn save_from_image(root: &Path, file: &Path) -> Result<LibrarySave, CoreError> {
         account_id: folder_account_id(file),
         seal: seal_from_image(file, &bytes),
         created_at: created_at(file),
+        progress_percent: None,
+        progress_chapter: None,
+        save_description: None,
     })
+}
+
+fn gta_progress(dir: &Path, title_id: Option<&str>, doc: Option<&sfo::SfoDocument>) -> (Option<u8>, Option<u8>) {
+    if !matches!(title_id, Some("PPSA01547" | "PPSA38500" | "PPSA29660")) {
+        return (None, None);
+    }
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    let mut percent = None;
+    while let Some((folder, depth)) = stack.pop() {
+        if depth > 5 || visited > 256 { continue; }
+        let Ok(entries) = fs::read_dir(folder) else { continue };
+        for entry in entries.flatten() {
+            visited += 1;
+            let path = entry.path();
+            if path.is_dir() { stack.push((path, depth + 1)); continue; }
+            if !path.is_file() { continue; }
+            let Ok(mut file) = fs::File::open(path) else { continue };
+            let mut header = [0u8; 0x15c];
+            if std::io::Read::read_exact(&mut file, &mut header).is_ok() && &header[..4] == b"ASAV" && header[8] == 1 {
+                let value = f32::from_le_bytes(header[0x158..0x15c].try_into().unwrap_or([0; 4]));
+                if value.is_finite() && (0.0..=100.0).contains(&value) {
+                    percent = Some(value.round() as u8);
+                    break;
+                }
+            }
+        }
+        if percent.is_some() { break; }
+    }
+    let text = doc.and_then(|doc| doc.get("SUBTITLE").or_else(|| doc.get("DETAIL"))).unwrap_or("");
+    let lower = text.to_ascii_lowercase();
+    let chapter = lower.find("chapter ").and_then(|index| lower[index + 8..].chars().next()).and_then(|ch| ch.to_digit(10)).filter(|value| (1..=5).contains(value)).map(|value| value as u8);
+    (percent, chapter)
 }
 
 fn created_at(path: &Path) -> Option<i64> {
@@ -519,6 +567,9 @@ fn append_manager_saves(conn: &Connection, saves: &mut Vec<LibrarySave>) -> Resu
                 account_id: account_id_from_raw(save.account_id.as_deref()),
                 seal: None,
                 created_at: None,
+                progress_percent: None,
+                progress_chapter: None,
+                save_description: None,
             });
         }
     }
