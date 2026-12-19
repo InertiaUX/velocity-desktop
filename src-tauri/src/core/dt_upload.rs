@@ -204,22 +204,50 @@ impl UploadState {
 /// The IPv6 link-local address on the adapter that carries `bind_ip`.
 fn link_local_for(bind_ip: Ipv4Addr) -> Option<(Ipv6Addr, u32)> {
     // if-addrs hides fe80:: addresses, so only use it to find the adapter index.
-    let scope = if_addrs::get_if_addrs().ok()?.into_iter().find_map(|iface| match iface.addr {
-        if_addrs::IfAddr::V4(v4) if v4.ip == bind_ip => iface.index,
-        _ => None,
-    })?;
+    let scope = if_addrs::get_if_addrs()
+        .ok()
+        .and_then(|ifaces| {
+            ifaces.into_iter().find_map(|iface| match iface.addr {
+                if_addrs::IfAddr::V4(v4) if v4.ip == bind_ip => iface.index,
+                _ => None,
+            })
+        })
+        .unwrap_or(0);
     // Routing to all-nodes on that adapter makes the OS pick its link-local source address.
-    let socket = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, scope))).ok()?;
+    // Bind wildcard [::]:0 with scope 0 (Windows rejects a non-zero scope on ::).
     let all_nodes = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
-    socket.connect(SocketAddr::V6(SocketAddrV6::new(all_nodes, DATA_PORT, 0, scope))).ok()?;
-    let SocketAddr::V6(local) = socket.local_addr().ok()? else {
-        return None;
-    };
-    let mut segments = local.ip().segments();
-    // macOS can embed the scope in the second segment; it is zero on the wire.
-    segments[1..4].fill(0);
-    let ip = Ipv6Addr::from(segments);
-    is_link_local(&ip).then_some((ip, scope))
+    for try_scope in [scope, 0] {
+        let Ok(socket) = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
+            0,
+            0,
+            0,
+        ))) else {
+            continue;
+        };
+        if socket
+            .connect(SocketAddr::V6(SocketAddrV6::new(
+                all_nodes,
+                DATA_PORT,
+                0,
+                try_scope,
+            )))
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(SocketAddr::V6(local)) = socket.local_addr() else {
+            continue;
+        };
+        let mut segments = local.ip().segments();
+        // macOS can embed the scope in the second segment; it is zero on the wire.
+        segments[1..4].fill(0);
+        let ip = Ipv6Addr::from(segments);
+        if is_link_local(&ip) {
+            return Some((ip, try_scope));
+        }
+    }
+    None
 }
 
 fn is_link_local(ip: &Ipv6Addr) -> bool {

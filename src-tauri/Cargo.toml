@@ -1,6 +1,6 @@
 [package]
 name = "velocity-desktop"
-version = "0.2.2"
+version = "0.2.3"
 description = "Velocity Desktop, the local control panel for PlayStation save management"
 authors = ["Inertia Interactive"]
 edition = "2024"

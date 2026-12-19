@@ -5,6 +5,12 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.2.3',
+    notes: [
+      'Windows uploads over IPv6 find the PS5 link-local route again, so Data Transfer no longer stops with "no IPv6 link-local address" on Windows.',
+    ],
+  },
+  {
     version: '0.2.2',
     notes: [
       'Data Transfer uploads can now send one or more save files or folders from this computer, with automatic PS5 save filename normalization and IPv6 link-local support.',
