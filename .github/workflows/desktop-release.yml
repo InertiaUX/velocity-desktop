@@ -50,6 +50,8 @@ jobs:
       - name: Build Desktop
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/velocity-desktop-target
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run desktop:build
       - name: Collect installers
         env:
@@ -71,23 +73,31 @@ jobs:
             macos-arm64)
               DMG="$(find "$BUNDLE/dmg" -name '*.dmg' -type f | head -n 1)"
               APP="$(find "$BUNDLE/macos" -name '*.app' -type d | head -n 1)"
+              APP_UPDATE="$(find "$BUNDLE/macos" -maxdepth 1 -name '*.app.tar.gz' -type f | head -n 1)"
               copy_one "$DMG" "$OUT/Velocity-Desktop-$VERSION-macOS-arm64.dmg"
               ditto -c -k --keepParent "$APP" "$OUT/Velocity-Desktop-$VERSION-macOS-arm64.zip"
+              copy_one "$APP_UPDATE" "$OUT/Velocity-Desktop-$VERSION-macOS-arm64.app.tar.gz"
+              copy_one "$APP_UPDATE.sig" "$OUT/Velocity-Desktop-$VERSION-macOS-arm64.app.tar.gz.sig"
               ;;
             macos-x64)
               DMG="$(find "$BUNDLE/dmg" -name '*.dmg' -type f | head -n 1)"
               APP="$(find "$BUNDLE/macos" -name '*.app' -type d | head -n 1)"
+              APP_UPDATE="$(find "$BUNDLE/macos" -maxdepth 1 -name '*.app.tar.gz' -type f | head -n 1)"
               copy_one "$DMG" "$OUT/Velocity-Desktop-$VERSION-macOS-x86_64.dmg"
               ditto -c -k --keepParent "$APP" "$OUT/Velocity-Desktop-$VERSION-macOS-x86_64.zip"
+              copy_one "$APP_UPDATE" "$OUT/Velocity-Desktop-$VERSION-macOS-x86_64.app.tar.gz"
+              copy_one "$APP_UPDATE.sig" "$OUT/Velocity-Desktop-$VERSION-macOS-x86_64.app.tar.gz.sig"
               ;;
             windows-x64)
               SETUP="$(find "$BUNDLE" -name '*-setup.exe' -type f | head -n 1)"
               copy_one "$SETUP" "$OUT/Velocity-Desktop-$VERSION-windows-x64-setup.exe"
+              copy_one "$SETUP.sig" "$OUT/Velocity-Desktop-$VERSION-windows-x64-setup.exe.sig"
               ;;
             linux-x64)
               APPIMAGE="$(find "$BUNDLE" \( -name '*.AppImage' -o -name '*.appimage' \) -type f | head -n 1)"
               DEB="$(find "$BUNDLE" -name '*.deb' -type f | head -n 1)"
               copy_one "$APPIMAGE" "$OUT/Velocity-Desktop-$VERSION-linux-x64.AppImage"
+              copy_one "$APPIMAGE.sig" "$OUT/Velocity-Desktop-$VERSION-linux-x64.AppImage.sig"
               copy_one "$DEB" "$OUT/Velocity-Desktop-$VERSION-linux-x64.deb"
               ;;
           esac
@@ -105,10 +115,61 @@ jobs:
         with:
           path: dist/desktop
           merge-multiple: true
+      - name: Create updater manifest
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${TAG#desktop-}"
+          VERSION="${TAG#v}"
+          RELEASE_TAG="$TAG" VERSION="$VERSION" PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path("dist/desktop")
+          version = os.environ["VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          base_url = f"https://github.com/InertiaUX/velocity-desktop-releases/releases/download/{tag}"
+
+          assets = {
+              "darwin-aarch64": "Velocity-Desktop-" + version + "-macOS-arm64.app.tar.gz",
+              "darwin-x86_64": "Velocity-Desktop-" + version + "-macOS-x86_64.app.tar.gz",
+              "windows-x86_64": "Velocity-Desktop-" + version + "-windows-x64-setup.exe",
+              "linux-x86_64": "Velocity-Desktop-" + version + "-linux-x64.AppImage",
+          }
+          platforms = {}
+          for target, filename in assets.items():
+              signature_path = root / (filename + ".sig")
+              update_path = root / filename
+              if not update_path.is_file() or not signature_path.is_file():
+                  raise SystemExit(f"missing signed updater asset: {filename}")
+              entry = {
+                  "signature": signature_path.read_text(encoding="utf-8").strip(),
+                  "url": f"{base_url}/{filename}",
+              }
+              platforms[target] = entry
+              aliases = {
+                  "darwin-aarch64": ("darwin-aarch64-app",),
+                  "darwin-x86_64": ("darwin-x86_64-app",),
+                  "windows-x86_64": ("windows-x86_64-nsis",),
+                  "linux-x86_64": ("linux-x86_64-appimage",),
+              }
+              for alias in aliases.get(target, ()):
+                  platforms[alias] = entry
+
+          manifest = {
+              "version": version,
+              "notes": f"Velocity Desktop {version}",
+              "pub_date": os.environ["PUB_DATE"],
+              "platforms": platforms,
+          }
+          (root / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
       - name: Checksums
         run: |
           cd dist/desktop
-          sha256sum Velocity-Desktop-* > SHA256SUMS
+          sha256sum Velocity-Desktop-* latest.json > SHA256SUMS
       - name: Publish public release
         env:
           GH_TOKEN: ${{ secrets.VELOCITY_DESKTOP_RELEASES_TOKEN }}
@@ -116,14 +177,18 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${TAG#desktop-}"
-          gh release create "$TAG" \
-            dist/desktop/Velocity-Desktop-* \
-            dist/desktop/SHA256SUMS \
-            -R InertiaUX/velocity-desktop-releases \
-            --title "Velocity Desktop $TAG" \
-            --latest \
-            --notes "Velocity Desktop $TAG
+          RELEASE_REPO="InertiaUX/velocity-desktop-releases"
+          ASSETS=(dist/desktop/Velocity-Desktop-* dist/desktop/latest.json dist/desktop/SHA256SUMS)
+          NOTES="Velocity Desktop $TAG
 
           Public install files for the computer app. This repository does not include Velocity source.
 
           A published Desktop build is an installer. It is not a recorded console or pairing result."
+          if gh release view "$TAG" -R "$RELEASE_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" -R "$RELEASE_REPO" --clobber
+            gh release edit "$TAG" -R "$RELEASE_REPO" \
+              --title "Velocity Desktop $TAG" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "${ASSETS[@]}" -R "$RELEASE_REPO" \
+              --title "Velocity Desktop $TAG" --latest --notes "$NOTES"
+          fi
