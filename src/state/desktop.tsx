@@ -5,6 +5,7 @@ import {
   isDesktopRuntime,
   listActivity,
   listConsoles,
+  reportClientError,
   updateSettings,
 } from '../lib/core'
 import type {
@@ -100,6 +101,28 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
 
     return () => {
       cancelled = true
+    }
+  }, [runtime])
+
+  useEffect(() => {
+    if (!runtime) {
+      return
+    }
+    const reported = new Set<string>()
+    const sendOnce = (code: 'frontend_error' | 'unhandled_promise') => {
+      if (reported.has(code)) {
+        return
+      }
+      reported.add(code)
+      void reportClientError(code).catch(() => undefined)
+    }
+    const onError = () => sendOnce('frontend_error')
+    const onUnhandledRejection = () => sendOnce('unhandled_promise')
+    window.addEventListener('error', onError)
+    window.addEventListener('unhandledrejection', onUnhandledRejection)
+    return () => {
+      window.removeEventListener('error', onError)
+      window.removeEventListener('unhandledrejection', onUnhandledRejection)
     }
   }, [runtime])
 

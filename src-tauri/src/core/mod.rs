@@ -4,6 +4,7 @@ pub mod backup;
 pub mod community;
 pub mod github_auth;
 pub mod github_share;
+pub mod issue_reports;
 pub mod console_desk;
 pub mod consoles;
 pub mod db;

@@ -285,6 +285,7 @@ fn finish(db_path: &Path, id: i64, outcome: Result<FinishedJob, String>, stop: &
             );
         }
         Err(message) => {
+            super::issue_reports::report_save_job_failure(db_path, id, &message);
             let _ = conn.execute(
                 "UPDATE save_jobs SET state = 'failed', phase = ?1, error = ?1 WHERE id = ?2 AND state = 'running'",
                 params![message, id],
@@ -717,16 +718,32 @@ fn size_ok(path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-const ENCRYPT_SIDECARS: &[&str] = &["PS5IMAGE", "PS5KEY", "PS5PARAM_SIZE", "chives.json"];
+const ENCRYPT_SIDECARS: &[&str] = &[
+    "PS5IMAGE",
+    "PS5KEY",
+    "PS5PARAM_SIZE",
+    "vty.json",
+    "chives.json",
+];
 
 fn encrypt_payload(path: &Path, library: &Path) -> Result<PathBuf, String> {
-    if path.is_file() {
+    let save_folder = if path.is_file() {
         if sealed_image(path) {
             return size_ok(path);
         }
-        return Err("Encrypt needs the decrypted save folder.".into());
-    }
-    let sfo = param_sfo_path(path).ok_or_else(|| "That folder does not look like a decrypted save.".to_string())?;
+        let is_decrypted_image = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("decrypted"));
+        if !is_decrypted_image {
+            return Err("Encrypt needs a decrypted save folder or a .decrypted file with its save metadata.".into());
+        }
+        path.parent()
+            .ok_or_else(|| "That decrypted save could not be opened.".to_string())?
+    } else {
+        path
+    };
+    let sfo = param_sfo_path(save_folder)
+        .ok_or_else(|| "That folder does not contain PARAM.SFO for a decrypted save.".to_string())?;
     let tree = save_tree_root(&sfo);
     if !tree.starts_with(library) {
         return Err("That save is not in the library folder.".into());
@@ -743,7 +760,10 @@ fn encrypt_payload(path: &Path, library: &Path) -> Result<PathBuf, String> {
     if !tree.join("PS5IMAGE").is_file() && !extras.iter().any(|item| file_name_is(item, "PS5IMAGE")) {
         return Err("Encrypt needs the original image next to this save. Decrypt it on the console first.".into());
     }
-    if !tree.join("chives.json").is_file() && !extras.iter().any(|item| file_name_is(item, "chives.json")) {
+    let has_geometry = ["vty.json", "chives.json"].iter().any(|name| {
+        tree.join(name).is_file() || extras.iter().any(|item| file_name_is(item, name))
+    });
+    if !has_geometry {
         return Err("Encrypt needs the image details next to this save. Decrypt it on the console first.".into());
     }
     let stamp = SystemTime::now()
@@ -1013,6 +1033,43 @@ fn take_manager_output(
     })
 }
 
+fn local_output_fallback(
+    outputs: &[serde_json::Value],
+    name: &str,
+    db_path: &Path,
+    id: i64,
+) -> Option<String> {
+    let item = outputs
+        .iter()
+        .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(name))?;
+    let local = item.get("local_path").and_then(|v| v.as_str())?;
+    if local.is_empty() {
+        return None;
+    }
+    let meta = fs::metadata(local).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let bytes = fs::read(local).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let parent = db_path.parent()?;
+    let dir = parent.join("job-results").join(id.to_string());
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(output_file_name(name, &bytes));
+    fs::write(&path, &bytes).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+fn output_download_error(name: &str, status: u16) -> String {
+    if status == 404 {
+        format!("{name} did not download (404). The manager may need to be updated.")
+    } else {
+        format!("{name} did not download ({status})")
+    }
+}
+
 fn fetch_manager_output(
     ip: Ipv4Addr,
     port: u16,
@@ -1068,7 +1125,7 @@ fn fetch_manager_output(
             };
             let status = response.status();
             if !status.is_success() {
-                last_error = Some(format!("{name} did not download ({})", status.as_u16()));
+                last_error = Some(output_download_error(name, status.as_u16()));
                 continue;
             }
             let Ok(bytes) = response.bytes() else {
@@ -1095,6 +1152,12 @@ fn fetch_manager_output(
             }
             return OutputFetch {
                 path: Some(path.to_string_lossy().into_owned()),
+                error: None,
+            };
+        }
+        if let Some(path) = local_output_fallback(outputs, name, db_path, id) {
+            return OutputFetch {
+                path: Some(path),
                 error: None,
             };
         }
@@ -1553,7 +1616,7 @@ fn fetch_named_output(
             };
             let status = response.status();
             if !status.is_success() {
-                last_error = Some(format!("{name} did not download ({})", status.as_u16()));
+                last_error = Some(output_download_error(name, status.as_u16()));
                 continue;
             }
             let Ok(bytes) = response.bytes() else {
@@ -1946,7 +2009,7 @@ mod tests {
         fs::write(save.join("sce_sys").join("param.sfo"), b"\x00PSF").unwrap();
         fs::write(save.join("data.bin"), b"SAVE").unwrap();
         fs::write(bundle.join("PS5IMAGE"), vec![0x02u8; 32]).unwrap();
-        fs::write(bundle.join("chives.json"), b"{\"ok\":true}").unwrap();
+        fs::write(bundle.join("vty.json"), b"{\"ok\":true}").unwrap();
         fs::write(bundle.join("PS5KEY"), vec![0x11u8; 32]).unwrap();
         let mut job = request("encrypt");
         job.path = save.to_string_lossy().into_owned();
@@ -1958,7 +2021,7 @@ mod tests {
         assert!(text.contains("sce_sys/param.sfo"));
         assert!(text.contains("data.bin"));
         assert!(text.contains("PS5IMAGE"));
-        assert!(text.contains("chives.json"));
+        assert!(text.contains("vty.json"));
         assert!(text.contains("PS5KEY"));
         discard_staging(&packed);
         assert!(!packed.exists());

@@ -5,6 +5,16 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.1.8',
+    notes: [
+      'Desktop can send diagnostic reports for failed save jobs and uncaught app errors. You can turn this off in Settings.',
+      'Save Library shows Velocity backups and downloads with the saves inside each run.',
+      'Data Transfer uploads can include selected saves and require confirmation before sending.',
+      'Save files can be opened with Velocity and imported into Save Library.',
+      'Decrypted Grand Theft Auto VI saves can show their available progress details.',
+    ],
+  },
+  {
     version: '0.1.7',
     notes: [
       'The Download save list scrolls inside the window, so every save can be reached on smaller screens.',

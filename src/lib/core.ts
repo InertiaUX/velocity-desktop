@@ -50,6 +50,12 @@ export async function updateSettings(
   return invoke<DesktopSettings>('update_settings', { settings })
 }
 
+export async function reportClientError(
+  errorCode: 'frontend_error' | 'unhandled_promise',
+): Promise<void> {
+  await invoke('report_client_error', { errorCode })
+}
+
 export async function listActivity(limit = 50): Promise<ActivityEvent[]> {
   return invoke<ActivityEvent[]>('list_activity', { limit })
 }
@@ -60,6 +66,10 @@ export async function listLibrary(): Promise<LibrarySave[]> {
 
 export async function importLibrarySave(path: string): Promise<string> {
   return invoke<string>('import_library_save', { path })
+}
+
+export async function takeOpenedFiles(): Promise<string[]> {
+  return invoke<string[]>('take_opened_files')
 }
 
 export async function listConsoles(): Promise<ConsoleRecord[]> {
@@ -189,8 +199,9 @@ export async function listBackupRuns(): Promise<BackupRun[]> {
 export async function startConsoleRestore(
   id: string,
   path: string,
+  entryIds: number[],
 ): Promise<RestoreStatus> {
-  return invoke<RestoreStatus>('start_console_restore', { id, path })
+  return invoke<RestoreStatus>('start_console_restore', { id, path, entryIds })
 }
 
 export async function restoreStatus(): Promise<RestoreStatus> {

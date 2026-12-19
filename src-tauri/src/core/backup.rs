@@ -614,11 +614,17 @@ pub fn list_backup_runs(conn: &Connection) -> Result<Vec<BackupRun>, CoreError> 
             let stamp = stamp_entry.file_name().to_string_lossy().into_owned();
             let has_manifest = stamp_path.join("manifest.json").is_file()
                 && stamp_path.join("metadata.db").is_file();
+            let saves = if stamp_path.join("metadata.db").is_file() {
+                dt_download::list_save_choices(&stamp_path.join("metadata.db")).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             runs.push(BackupRun {
                 console_id: console_id.clone(),
                 stamp,
                 path: path_to_string(&stamp_path),
                 has_manifest,
+                saves,
             });
         }
     }
@@ -633,6 +639,7 @@ pub struct BackupRun {
     pub stamp: String,
     pub path: String,
     pub has_manifest: bool,
+    pub saves: Vec<SaveChoice>,
 }
 
 #[cfg(test)]

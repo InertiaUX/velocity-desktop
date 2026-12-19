@@ -4,6 +4,7 @@ export type DesktopSettings = {
   pairingKeyHelper?: string | null
   pairingApiUrl?: string | null
   autoUpdate?: boolean | null
+  reportErrors?: boolean | null
   pairingHostName?: string | null
   payloadPath?: string | null
 }
@@ -103,6 +104,9 @@ export type LibrarySave = {
   accountId: string | null
   seal: 'encrypted' | 'decrypted' | null
   createdAt: number | null
+  progressPercent: number | null
+  progressChapter: number | null
+  saveDescription: string | null
 }
 
 export type BackupChoice = {
@@ -146,6 +150,7 @@ export type BackupRun = {
   stamp: string
   path: string
   hasManifest: boolean
+  saves: BackupChoice[]
 }
 
 export type SaveJob = {

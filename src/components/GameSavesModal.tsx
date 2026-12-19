@@ -104,6 +104,8 @@ function saveTitle(save: LibrarySave, accounts: PsnAccount[]) {
     <span className="save-list-title">
       <span className="save-list-name">{save.saveName || 'Unnamed save'}</span>
       {seal ? <span className="save-seal">{seal}</span> : null}
+      {save.progressPercent != null ? <span className="save-seal">{save.progressPercent}%{save.progressChapter ? ` · Chapter ${save.progressChapter}` : ''}</span> : null}
+      {save.saveDescription ? <span className="save-seal">{save.saveDescription}</span> : null}
       {psn ? <span className="save-psn">{psn}</span> : null}
     </span>
   )
@@ -358,6 +360,8 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                   <option value="account">Account</option>
                   <option value="encrypted">Encrypted only</option>
                   <option value="decrypted">Decrypted only</option>
+                  <option value="progress">Progress, highest first</option>
+                  <option value="chapter">Chapter, highest first</option>
                 </select>
               </label>
               {sort === 'encrypted' || sort === 'decrypted' ? (

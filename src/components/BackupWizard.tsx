@@ -76,16 +76,17 @@ function formatEta(seconds: number): string {
 }
 
 function choiceLabel(choice: BackupChoice): string {
-  return choice.titleName?.trim() || choice.title
+  const name = choice.titleName?.trim()
+  const id = choice.titleId?.trim()
+  return name && id ? `${name} · ${id}` : name || choice.title
 }
 
 function choiceMeta(choice: BackupChoice): string {
-  const id = choice.titleId?.trim() || choice.title
   const parts = [
-    choice.titleName?.trim() ? id : 'Game name not found',
+    choice.titleName?.trim() ? null : 'Game name not found',
     choice.downloaded ? 'Copied' : choice.owner,
     formatSize(choice.size),
-  ]
+  ].filter((part): part is string => Boolean(part))
   return parts.join(' · ')
 }
 

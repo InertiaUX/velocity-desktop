@@ -8,6 +8,7 @@ use crate::core::consoles::{self, ConsoleRecord};
 use crate::core::db;
 use crate::core::discover;
 use crate::core::library::{self, LibrarySave};
+use crate::core::issue_reports;
 use crate::core::modules::{self, InstalledModule, ModuleInspect, ModulesFolder};
 use crate::core::backup::{self, BackupRun, BackupStatus};
 use crate::core::community::{
@@ -52,6 +53,16 @@ pub fn update_settings(
     )
     .map_err(String::from)?;
     Ok(saved)
+}
+
+#[tauri::command]
+pub fn report_client_error(state: State<'_, CoreState>, error_code: String) {
+    let code = match error_code.as_str() {
+        "frontend_error" => "frontend_error",
+        "unhandled_promise" => "unhandled_promise",
+        _ => return,
+    };
+    issue_reports::report_client_error(&state.paths.db_path, code);
 }
 
 #[tauri::command]
@@ -482,13 +493,14 @@ pub fn start_console_restore(
     state: State<'_, CoreState>,
     id: String,
     path: String,
+    entry_ids: Vec<u32>,
 ) -> Result<RestoreStatus, String> {
     let backup_active = state.backup.status().map_err(String::from)?.active;
     let status = {
         let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
         state
             .restore
-            .start(&conn, &id, &path, backup_active)
+            .start(&conn, &id, &path, backup_active, entry_ids)
             .map_err(String::from)?
     };
     if let Some(name) = status.console_name.as_deref() {

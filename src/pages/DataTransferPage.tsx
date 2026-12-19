@@ -179,8 +179,9 @@ export function DataTransferPage() {
       </section>
 
       {flow && chosen ? (
-        <section className="panel">
-          <h2>{flow === 'download' ? 'Download' : 'Upload'}</h2>
+        <div className="modal-backdrop" role="presentation" onClick={() => setFlow(null)}>
+        <section className="modal" role="dialog" aria-modal="true" aria-labelledby="transfer-flow-title" onClick={(event) => event.stopPropagation()}>
+          <h2 id="transfer-flow-title">{flow === 'download' ? 'Download' : 'Upload'}</h2>
           <label className="field">
             PlayStation
             <select
@@ -221,7 +222,7 @@ export function DataTransferPage() {
                 className="btn"
                 type="button"
                 disabled={!runtime || !backupPath || freeBytes === 0}
-                onClick={() => setDownloadOpen(true)}
+                onClick={() => { setFlow(null); setDownloadOpen(true) }}
               >
                 Start download
               </button>
@@ -229,16 +230,18 @@ export function DataTransferPage() {
           ) : (
             <>
               <p className="muted">
-                Keep another backup before uploading. On {chosen.name}, open
-                Settings, System, System Software, Data Transfer, and select{' '}
-                {computerName}.
+                On {chosen.name}, open Settings, System, System Software, Data Transfer, and select {computerName}. The upload dialog will show the save replacement warning before anything is sent.
               </p>
-              <button className="btn" type="button" disabled={!runtime} onClick={() => setUploadOpen(true)}>
+              <button className="btn" type="button" disabled={!runtime} onClick={() => { setFlow(null); setUploadOpen(true) }}>
                 Choose a backup
               </button>
             </>
           )}
+          <div className="btn-row modal-actions">
+            <button className="btn" type="button" onClick={() => setFlow(null)}>Close</button>
+          </div>
         </section>
+        </div>
       ) : null}
 
       <section className="panel">
@@ -297,7 +300,7 @@ export function DataTransferPage() {
                     type="button"
                     disabled={!runtime || paired.length === 0}
                     onClick={() => {
-                      setFlow('upload')
+                      setFlow(null)
                       setConsoleId(
                         paired.find((console) => console.id === run.consoleId)?.id ??
                           paired[0]?.id ??

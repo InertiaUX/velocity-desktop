@@ -7,6 +7,9 @@ on:
         description: Release tag, for example v0.1.1
         required: true
         type: string
+  push:
+    tags:
+      - "desktop-v*"
 
 permissions:
   contents: read
@@ -93,3 +96,34 @@ jobs:
         with:
           name: desktop-${{ matrix.artifact }}
           path: dist/desktop/Velocity-Desktop-*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/desktop
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist/desktop
+          sha256sum Velocity-Desktop-* > SHA256SUMS
+      - name: Publish public release
+        env:
+          GH_TOKEN: ${{ secrets.VELOCITY_DESKTOP_RELEASES_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${TAG#desktop-}"
+          gh release create "$TAG" \
+            dist/desktop/Velocity-Desktop-* \
+            dist/desktop/SHA256SUMS \
+            -R InertiaUX/velocity-desktop-releases \
+            --title "Velocity Desktop $TAG" \
+            --latest \
+            --notes "Velocity Desktop $TAG
+
+          Public install files for the computer app. This repository does not include Velocity source.
+
+          A published Desktop build is an installer. It is not a recorded console or pairing result."

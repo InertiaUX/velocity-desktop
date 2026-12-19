@@ -79,7 +79,11 @@ impl RestoreRuntime {
         console_id: &str,
         backup_path: &str,
         backup_active: bool,
+        selected_entry_ids: Vec<u32>,
     ) -> Result<RestoreStatus, CoreError> {
+        if selected_entry_ids.is_empty() {
+            return Err(CoreError::InvalidSetting("Choose at least one save to upload.".into()));
+        }
         if backup_active {
             return Err(CoreError::InvalidConsole(
                 "A backup is already running. Wait for it to finish before restoring.".into(),
@@ -144,6 +148,7 @@ impl RestoreRuntime {
             firmware,
             backup_dir,
             host_name,
+            selected_entry_ids,
         };
         let stop = Arc::clone(&session.stop);
         let handle = thread::spawn(move || {
