@@ -71,6 +71,8 @@ export type SaveSort =
   | 'account'
   | 'encrypted'
   | 'decrypted'
+  | 'progress'
+  | 'chapter'
 
 function byName(left: LibrarySave, right: LibrarySave): number {
   return (left.saveName || 'Unnamed save').localeCompare(right.saveName || 'Unnamed save', undefined, {
@@ -104,6 +106,8 @@ export function arrangeSaves(
         : saves.slice()
   const copy = visible.slice()
   copy.sort((left, right) => {
+    if (sort === 'progress') return (right.progressPercent ?? -1) - (left.progressPercent ?? -1) || byName(left, right)
+    if (sort === 'chapter') return (right.progressChapter ?? -1) - (left.progressChapter ?? -1) || byName(left, right)
     if (sort === 'newest' || sort === 'oldest') {
       if (left.createdAt == null && right.createdAt == null) {
         return byName(left, right)

@@ -1,8 +1,10 @@
-import { useState } from 'react'
-import { NavLink, Outlet } from 'react-router'
+import { useEffect, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
+import { NavLink, Outlet, useNavigate } from 'react-router'
 import { Logo } from '../components/Logo'
 import { CHANGELOG } from '../lib/changelog'
-import { reportIssue } from '../lib/support'
+import { donateToVelocity, reportIssue } from '../lib/support'
+import { importLibrarySave, isDesktopRuntime, takeOpenedFiles } from '../lib/core'
 import { useDesktop } from '../state/context'
 
 type NavItem = {
@@ -72,7 +74,26 @@ export function DesktopLayout() {
   const accountCount = status?.accountCount ?? 0
   const version = status?.appVersion ?? ''
   const [notesOpen, setNotesOpen] = useState(false)
+  const navigate = useNavigate()
   const visibleSaves = saveNav.filter((item) => !item.module || communityEnabled)
+
+  useEffect(() => {
+    if (!isDesktopRuntime()) return
+    let active = true
+    let unlisten: (() => void) | undefined
+    const openFiles = async (paths: string[]) => {
+      let last: string | null = null
+      let openError: string | null = null
+      for (const path of paths) {
+        try { last = await importLibrarySave(path) }
+        catch (error) { openError = error instanceof Error ? error.message : String(error) }
+      }
+      if (active && (last || openError)) navigate('/library', { state: { openedSavePath: last, openedSaveError: openError } })
+    }
+    void listen<string[]>('velocity-open-files', (event) => { void openFiles(event.payload) }).then((stop) => { unlisten = stop })
+    void takeOpenedFiles().then((paths) => { if (paths.length) void openFiles(paths) }).catch(() => undefined)
+    return () => { active = false; unlisten?.() }
+  }, [navigate])
 
   return (
     <div className="desktop-shell">
@@ -117,6 +138,13 @@ export function DesktopLayout() {
             onClick={() => void reportIssue(version)}
           >
             Report an issue
+          </button>
+          <button
+            className="version-link"
+            type="button"
+            onClick={() => void donateToVelocity()}
+          >
+            Donate to Velocity
           </button>
         </div>
       </aside>

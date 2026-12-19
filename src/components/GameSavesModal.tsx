@@ -16,6 +16,8 @@ import { PathLink } from './PathLink'
 type GameSavesModalProps = {
   game: GameGroup
   runtime: boolean
+  initialSaves?: LibrarySave[]
+  initialAction?: 'encrypt' | 'decrypt' | 'resign'
   onClose: () => void
 }
 
@@ -104,21 +106,23 @@ function saveTitle(save: LibrarySave, accounts: PsnAccount[]) {
     <span className="save-list-title">
       <span className="save-list-name">{save.saveName || 'Unnamed save'}</span>
       {seal ? <span className="save-seal">{seal}</span> : null}
+      {save.progressPercent != null ? <span className="save-seal">{save.progressPercent}%{save.progressChapter ? ` · Chapter ${save.progressChapter}` : ''}</span> : null}
+      {save.saveDescription ? <span className="save-seal">{save.saveDescription}</span> : null}
       {psn ? <span className="save-psn">{psn}</span> : null}
     </span>
   )
 }
 
-export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) {
-  const [screen, setScreen] = useState<'pick' | 'job'>('pick')
+export function GameSavesModal({ game, runtime, initialSaves, initialAction, onClose }: GameSavesModalProps) {
+  const [screen, setScreen] = useState<'pick' | 'job'>(initialAction && initialSaves ? 'job' : 'pick')
   const [selectMultiple, setSelectMultiple] = useState(false)
   const [checked, setChecked] = useState<string[]>([])
-  const [chosen, setChosen] = useState<LibrarySave[]>([])
+  const [chosen, setChosen] = useState<LibrarySave[]>(initialSaves ?? [])
   const [accounts, setAccounts] = useState<PsnAccount[]>([])
   const [accountHex, setAccountHex] = useState('')
   const [titleId, setTitleId] = useState('')
   const [useExistingTitle, setUseExistingTitle] = useState(false)
-  const [action, setAction] = useState<string | null>(null)
+  const [action, setAction] = useState<string | null>(initialAction ?? null)
   const [job, setJob] = useState<SaveJob | null>(null)
   const [busy, setBusy] = useState(false)
   const [savedAt, setSavedAt] = useState<{ label: string; path: string } | null>(null)
@@ -358,6 +362,8 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                   <option value="account">Account</option>
                   <option value="encrypted">Encrypted only</option>
                   <option value="decrypted">Decrypted only</option>
+                  <option value="progress">Progress, highest first</option>
+                  <option value="chapter">Chapter, highest first</option>
                 </select>
               </label>
               {sort === 'encrypted' || sort === 'decrypted' ? (
@@ -395,7 +401,11 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
             </>
           ) : (
             <div className="save-actions">
-              <p className="muted">What should Velocity do with {subject}?</p>
+              <p className="muted">
+                {initialAction
+                  ? `Quick task: ${initialAction === 'resign' ? 'Re-sign' : initialAction === 'encrypt' ? 'Encrypt' : 'Decrypt'} ${subject}.`
+                  : `What should Velocity do with ${subject}?`}
+              </p>
               <ul className="save-list">
                 {chosen.map((save) => (
                   <li className="save-list-item" key={save.id}>
@@ -404,7 +414,7 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                 ))}
               </ul>
               <div className="btn-row">
-                {ACTIONS.filter((item) => actionVisible(item.id)).map((item) => (
+                {ACTIONS.filter((item) => (!initialAction || item.id === initialAction) && actionVisible(item.id)).map((item) => (
                   <button
                     key={item.id}
                     className={actionClass(item.id)}
@@ -416,7 +426,7 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                   </button>
                 ))}
               </div>
-              {accounts.length > 0 ? (
+              {(!initialAction || initialAction === 'resign') && accounts.length > 0 ? (
                 <label className="field">
                   Saved account
                   <select
@@ -432,9 +442,9 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                     ))}
                   </select>
                 </label>
-              ) : (
+              ) : !initialAction || initialAction === 'resign' ? (
                 <p className="muted">Add an account in Accounts before re-signing.</p>
-              )}
+              ) : null}
               {needsDecrypt ? (
                 <p className="muted">
                   An encrypted save can be re-signed. Decrypt it first if you want to change the region.
@@ -444,40 +454,48 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
                   A decrypted save is encrypted, re-signed, then decrypted again.
                 </p>
               )}
-              <button
-                className={actionClass('resign')}
-                type="button"
-                disabled={!runtime || busy || accountHex === ''}
-                onClick={() => void run('resign')}
-              >
-                Re-sign
-              </button>
-              <label className="field">
-                New title ID
-                <input
-                  value={useExistingTitle ? sharedTitleId : titleId}
-                  disabled={!runtime || busy || useExistingTitle}
-                  placeholder="PPSA01234"
-                  onChange={(event) => setTitleId(event.target.value)}
-                />
-              </label>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={useExistingTitle}
-                  disabled={!runtime || busy || sharedTitleId === ''}
-                  onChange={(event) => setUseExistingTitle(event.target.checked)}
-                />
-                Use existing
-              </label>
-              <button
-                className={actionClass('reregion')}
-                type="button"
-                disabled={!runtime || busy || regionTitleId === '' || needsDecrypt}
-                onClick={() => void run('reregion')}
-              >
-                Change region
-              </button>
+              {(!initialAction || initialAction === 'resign') ? (
+                <>
+                  <button
+                    className={actionClass('resign')}
+                    type="button"
+                    disabled={!runtime || busy || accountHex === ''}
+                    onClick={() => void run('resign')}
+                  >
+                    Re-sign
+                  </button>
+                </>
+              ) : null}
+              {!initialAction ? (
+                <>
+                  <label className="field">
+                    New title ID
+                    <input
+                      value={useExistingTitle ? sharedTitleId : titleId}
+                      disabled={!runtime || busy || useExistingTitle}
+                      placeholder="PPSA01234"
+                      onChange={(event) => setTitleId(event.target.value)}
+                    />
+                  </label>
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={useExistingTitle}
+                      disabled={!runtime || busy || sharedTitleId === ''}
+                      onChange={(event) => setUseExistingTitle(event.target.checked)}
+                    />
+                    Use existing
+                  </label>
+                  <button
+                    className={actionClass('reregion')}
+                    type="button"
+                    disabled={!runtime || busy || regionTitleId === '' || needsDecrypt}
+                    onClick={() => void run('reregion')}
+                  >
+                    Change region
+                  </button>
+                </>
+              ) : null}
             </div>
           )}
         </div>
@@ -527,7 +545,7 @@ export function GameSavesModal({ game, runtime, onClose }: GameSavesModalProps) 
               Next
             </button>
           ) : null}
-          {screen === 'job' && !busy ? (
+          {screen === 'job' && !busy && !initialAction ? (
             <button
               className="btn btn-small"
               type="button"

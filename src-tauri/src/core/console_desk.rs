@@ -293,6 +293,9 @@ fn manager_saves(console: &ConsoleRecord, ip: Ipv4Addr) -> Vec<LibrarySave> {
                 account_id: save.account_id.filter(|value| !value.is_empty()),
                 seal: None,
                 created_at: None,
+                progress_percent: None,
+                progress_chapter: None,
+                save_description: None,
             }
         })
         .collect()
