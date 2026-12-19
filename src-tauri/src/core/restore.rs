@@ -293,7 +293,7 @@ mod tests {
         db::migrate(&conn).unwrap();
         let runtime = RestoreRuntime::new();
         let err = runtime
-            .start(&conn, "missing", "/tmp", false)
+            .start(&conn, "missing", "/tmp", false, vec![1])
             .unwrap_err();
         assert!(format!("{err}").contains("registry") || format!("{err}").contains("Pair"));
         let _ = fs::remove_dir_all(&dir);

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ const MAX_COVER_BYTES: u64 = 2 * 1024 * 1024;
 const IMAGE_SCAN_BYTES: usize = 64 * 1024;
 /// Same floor the worker uses so a tiny file is not called an encrypted image.
 const MIN_IMAGE_BYTES: u64 = 2048;
+const MAX_ARCHIVE_FILES: usize = 256;
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -672,6 +675,14 @@ pub fn import_save(conn: &Connection, source: &str) -> Result<String, CoreError>
             "Choose a save, not the folder that holds the library.".into(),
         ));
     }
+    if src.is_file() && is_zip_file(&src) {
+        let parent = if src.starts_with(&root) {
+            src.parent().unwrap_or(&root).to_path_buf()
+        } else {
+            root.clone()
+        };
+        return import_archive(&src, &parent);
+    }
     if src.starts_with(&root) {
         return Ok(src.to_string_lossy().into_owned());
     }
@@ -692,6 +703,100 @@ pub fn import_save(conn: &Connection, source: &str) -> Result<String, CoreError>
         return Err(CoreError::InvalidSetting("That save could not be opened.".into()));
     }
     Ok(dest.to_string_lossy().into_owned())
+}
+
+fn is_zip_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        || read_prefix(path, 4).is_some_and(|head| head.starts_with(b"PK\x03\x04"))
+}
+
+/// Unpack a zipped save into its own folder under `parent` and return the one
+/// save inside it. The folder is removed when the archive is unsafe or holds
+/// no save or more than one.
+fn import_archive(src: &Path, parent: &Path) -> Result<String, CoreError> {
+    let stem = src
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("save");
+    let dest = unique_folder(parent, stem)?;
+    fs::create_dir_all(&dest)
+        .map_err(|_| CoreError::InvalidSetting("The library folder could not be opened.".into()))?;
+    let found = unpack_save_archive(src, &dest).and_then(|()| {
+        let mut saves = Vec::new();
+        walk(&dest, &dest, 0, &mut saves)?;
+        match saves.len() {
+            1 => Ok(saves.remove(0).path),
+            0 => Err(CoreError::InvalidSetting(
+                "That zip does not contain a PlayStation save.".into(),
+            )),
+            _ => Err(CoreError::InvalidSetting(
+                "That zip has more than one save. Choose a zip with one save.".into(),
+            )),
+        }
+    });
+    if found.is_err() {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    found
+}
+
+fn unpack_save_archive(src: &Path, dest: &Path) -> Result<(), CoreError> {
+    let unreadable = || CoreError::InvalidSetting("That zip could not be opened.".into());
+    let file = fs::File::open(src).map_err(|_| unreadable())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| unreadable())?;
+    if archive.len() > MAX_ARCHIVE_FILES {
+        return Err(CoreError::InvalidSetting("That zip has too many files.".into()));
+    }
+    let mut written: u64 = 0;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|_| unreadable())?;
+        if entry.is_symlink() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            return Err(CoreError::InvalidSetting("That zip has an unsafe file path.".into()));
+        };
+        // Finder adds resource forks under __MACOSX and .DS_Store files; neither belongs in a save.
+        if rel.components().any(|part| {
+            let part = part.as_os_str().to_string_lossy();
+            part == "__MACOSX" || part == ".DS_Store"
+        }) {
+            continue;
+        }
+        let target = dest.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&target).map_err(|_| unreadable())?;
+            continue;
+        }
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir).map_err(|_| unreadable())?;
+        }
+        let budget = MAX_ARCHIVE_BYTES.saturating_sub(written);
+        let mut out = fs::File::create(&target).map_err(|_| unreadable())?;
+        let copied = std::io::copy(&mut (&mut entry).take(budget + 1), &mut out).map_err(|_| unreadable())?;
+        if copied > budget {
+            return Err(CoreError::InvalidSetting("That zip is too large to add.".into()));
+        }
+        written += copied;
+    }
+    Ok(())
+}
+
+fn unique_folder(parent: &Path, name: &str) -> Result<PathBuf, CoreError> {
+    let direct = parent.join(name);
+    if !direct.exists() {
+        return Ok(direct);
+    }
+    for index in 2..100 {
+        let candidate = parent.join(format!("{name} {index}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(CoreError::InvalidSetting(
+        "The library folder already has that save.".into(),
+    ))
 }
 
 fn unique_destination(root: &Path, source: &Path) -> Result<PathBuf, CoreError> {
@@ -952,6 +1057,94 @@ mod tests {
         assert_eq!(fs::read(&copied).expect("read"), b"image");
         let again = import_save(&conn, &copied).expect("already in library");
         assert_eq!(again, copied);
+        let _ = fs::remove_dir_all(library);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    fn write_zip(path: &Path, files: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).expect("zip file"));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in files {
+            zip.start_file(*name, options).expect("start");
+            zip.write_all(bytes).expect("write");
+        }
+        zip.finish().expect("finish");
+    }
+
+    fn library_conn(library: &Path) -> Connection {
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        db::migrate(&conn).expect("migrate");
+        settings::update(
+            &conn,
+            DesktopSettings {
+                library_path: Some(library.to_string_lossy().into_owned()),
+                ..DesktopSettings::default()
+            },
+        )
+        .expect("settings");
+        conn
+    }
+
+    #[test]
+    fn import_unpacks_a_zipped_save_folder() {
+        let library = temp_dir();
+        let outside = temp_dir();
+        let zip_path = outside.join("SAVEDATASARC0000-decrypted.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("SAVEDATASARC0000-decrypted/sce_sys/param.sfo", b"\x00PSF"),
+                ("SAVEDATASARC0000-decrypted/SARC0000", b"SAVE"),
+                ("SAVEDATASARC0000-decrypted/vty.json", b"{}"),
+                ("__MACOSX/SAVEDATASARC0000-decrypted/._SARC0000", b"fork"),
+            ],
+        );
+        fs::create_dir_all(library.join("SAVEDATASARC0000-decrypted")).expect("taken name");
+        let conn = library_conn(&library);
+        let imported = import_save(&conn, zip_path.to_str().expect("path")).expect("import zip");
+        let imported = Path::new(&imported);
+        let root = library.canonicalize().expect("library");
+        assert!(imported.starts_with(root.join("SAVEDATASARC0000-decrypted 2")));
+        assert!(imported.ends_with("SAVEDATASARC0000-decrypted"));
+        assert_eq!(fs::read(imported.join("SARC0000")).expect("save"), b"SAVE");
+        assert!(imported.join("sce_sys").join("param.sfo").is_file());
+        assert!(!root.join("SAVEDATASARC0000-decrypted 2").join("__MACOSX").exists());
+        assert!(zip_path.is_file());
+
+        let flat = outside.join("save-tree.zip");
+        write_zip(&flat, &[("sce_sys/param.sfo", b"\x00PSF"), ("PS5IMAGE", b"IMG"), ("vty.json", b"{}")]);
+        let imported = import_save(&conn, flat.to_str().expect("path")).expect("import flat zip");
+        assert_eq!(Path::new(&imported), root.join("save-tree"));
+        assert_eq!(fs::read(root.join("save-tree").join("PS5IMAGE")).expect("image"), b"IMG");
+        let _ = fs::remove_dir_all(library);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn import_refuses_a_zip_without_one_safe_save() {
+        let library = temp_dir();
+        let outside = temp_dir();
+        let conn = library_conn(&library);
+
+        let empty = outside.join("notes.zip");
+        write_zip(&empty, &[("readme.txt", b"hi")]);
+        let err = import_save(&conn, empty.to_str().expect("path")).unwrap_err();
+        assert!(err.to_string().contains("does not contain"));
+        assert!(!library.join("notes").exists());
+
+        let unsafe_zip = outside.join("escape.zip");
+        write_zip(&unsafe_zip, &[("../outside.txt", b"x"), ("sce_sys/param.sfo", b"\x00PSF")]);
+        let err = import_save(&conn, unsafe_zip.to_str().expect("path")).unwrap_err();
+        assert!(err.to_string().contains("unsafe"));
+        assert!(!library.join("escape").exists());
+        assert!(!library.parent().expect("parent").join("outside.txt").exists());
+
+        let two = outside.join("two.zip");
+        write_zip(&two, &[("a/sce_sys/param.sfo", b"\x00PSF"), ("b/sce_sys/param.sfo", b"\x00PSF")]);
+        let err = import_save(&conn, two.to_str().expect("path")).unwrap_err();
+        assert!(err.to_string().contains("more than one"));
         let _ = fs::remove_dir_all(library);
         let _ = fs::remove_dir_all(outside);
     }

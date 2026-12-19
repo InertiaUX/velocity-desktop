@@ -748,23 +748,27 @@ fn encrypt_payload(path: &Path, library: &Path) -> Result<PathBuf, String> {
     if !tree.starts_with(library) {
         return Err("That save is not in the library folder.".into());
     }
-    let mut extras = Vec::new();
+    let mut extras: Vec<(String, PathBuf)> = Vec::new();
     for name in ENCRYPT_SIDECARS {
         if tree.join(name).is_file() {
             continue;
         }
         if let Some(found) = sidecar_beside(&tree, library, name) {
-            extras.push(found);
+            extras.push((name.to_string(), found));
         }
     }
-    if !tree.join("PS5IMAGE").is_file() && !extras.iter().any(|item| file_name_is(item, "PS5IMAGE")) {
+    if sidecar_path(&tree, &extras, "PS5IMAGE").is_none() {
         return Err("Encrypt needs the original image next to this save. Decrypt it on the console first.".into());
     }
-    let has_geometry = ["vty.json", "chives.json"].iter().any(|name| {
-        tree.join(name).is_file() || extras.iter().any(|item| file_name_is(item, name))
-    });
-    if !has_geometry {
-        return Err("Encrypt needs the image details next to this save. Decrypt it on the console first.".into());
+    let vty = sidecar_path(&tree, &extras, "vty.json");
+    let chives = sidecar_path(&tree, &extras, "chives.json");
+    match (vty, chives) {
+        (None, None) => {
+            return Err("Encrypt needs the image details next to this save. Decrypt it on the console first.".into());
+        }
+        // Engines up to v0.4.4 only read chives.json; the same geometry is sent under both names.
+        (Some(vty), None) => extras.push(("chives.json".into(), vty)),
+        _ => {}
     }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -802,9 +806,15 @@ fn sidecar_beside(tree: &Path, library: &Path, name: &str) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-fn file_name_is(path: &Path, name: &str) -> bool {
-    path.file_name()
-        .is_some_and(|value| value.eq_ignore_ascii_case(name))
+fn sidecar_path(tree: &Path, extras: &[(String, PathBuf)], name: &str) -> Option<PathBuf> {
+    let direct = tree.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    extras
+        .iter()
+        .find(|(entry, _)| entry.eq_ignore_ascii_case(name))
+        .map(|(_, path)| path.clone())
 }
 
 fn discard_staging(path: &Path) {
@@ -816,18 +826,14 @@ fn discard_staging(path: &Path) {
     }
 }
 
-fn write_store_zip(dest: &Path, tree: &Path, extras: &[PathBuf]) -> Result<(), String> {
+fn write_store_zip(dest: &Path, tree: &Path, extras: &[(String, PathBuf)]) -> Result<(), String> {
     let mut files = Vec::new();
     collect_tree(tree, tree, &mut files, 0)?;
-    for extra in extras {
-        let name = extra
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| "That save could not be opened.".to_string())?;
-        if files.iter().any(|(existing, _)| existing == name) {
+    for (name, extra) in extras {
+        if files.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(name)) {
             continue;
         }
-        files.push((name.to_string(), extra.clone()));
+        files.push((name.clone(), extra.clone()));
     }
     if files.is_empty() {
         return Err("That save folder is empty.".into());
@@ -2022,12 +2028,42 @@ mod tests {
         assert!(text.contains("data.bin"));
         assert!(text.contains("PS5IMAGE"));
         assert!(text.contains("vty.json"));
+        assert!(text.contains("chives.json"));
         assert!(text.contains("PS5KEY"));
         discard_staging(&packed);
         assert!(!packed.exists());
         fs::remove_file(bundle.join("PS5IMAGE")).unwrap();
         let err = payload_for_request(&job, &library).unwrap_err();
         assert!(err.contains("original image"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encrypt_sends_vty_geometry_under_both_names() {
+        let root = std::env::temp_dir().join(format!("velocity-encrypt-vty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let save = root.join("SAVEDATASARC0000-decrypted");
+        fs::create_dir_all(save.join("sce_sys")).unwrap();
+        fs::write(save.join("sce_sys").join("param.sfo"), b"\x00PSF").unwrap();
+        fs::write(save.join("PS5IMAGE"), vec![0x02u8; 32]).unwrap();
+        fs::write(save.join("vty.json"), b"{\"geometry\":1}").unwrap();
+        let mut job = request("encrypt");
+        job.path = save.to_string_lossy().into_owned();
+        let library = Some(root.to_string_lossy().into_owned());
+        let packed = payload_for_request(&job, &library).unwrap();
+        let bytes = fs::read(&packed).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("vty.json").count(), 2);
+        assert_eq!(text.matches("chives.json").count(), 2);
+        assert_eq!(text.matches("{\"geometry\":1}").count(), 2);
+        discard_staging(&packed);
+
+        fs::write(save.join("chives.json"), b"{\"geometry\":2}").unwrap();
+        let packed = payload_for_request(&job, &library).unwrap();
+        let text = String::from_utf8_lossy(&fs::read(&packed).unwrap()).into_owned();
+        assert_eq!(text.matches("chives.json").count(), 2);
+        assert_eq!(text.matches("{\"geometry\":1}").count(), 1);
+        discard_staging(&packed);
         let _ = fs::remove_dir_all(&root);
     }
 
