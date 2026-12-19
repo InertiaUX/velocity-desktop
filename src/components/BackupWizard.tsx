@@ -473,6 +473,17 @@ export function BackupWizard({
           ) : null}
           {choosing && choices.length > 0 ? (
             <div className="save-picker">
+              {available.length > 0 ? (
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={picked.length === available.length}
+                    disabled={sending}
+                    onChange={(event) => setPicked(event.target.checked ? available.map((choice) => choice.id) : [])}
+                  />
+                  Select all
+                </label>
+              ) : null}
               <ul className="save-list">
                 {choices.map((choice) => (
                   <li key={choice.id} className="save-list-item">

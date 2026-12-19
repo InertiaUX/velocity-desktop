@@ -163,19 +163,32 @@ fn entry() -> Result<Entry, CoreError> {
         .map_err(|_| CoreError::Probe("Velocity could not open the OS keychain.".into()))
 }
 
+fn token_cache() -> &'static Mutex<Option<Option<StoredTokens>>> {
+    static CACHE: OnceLock<Mutex<Option<Option<StoredTokens>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 fn load_tokens() -> Result<Option<StoredTokens>, CoreError> {
-    let value = match entry()?.get_password() {
-        Ok(value) => value,
-        Err(keyring::Error::NoEntry) => return Ok(None),
+    if let Ok(guard) = token_cache().lock() {
+        if let Some(cached) = guard.as_ref() {
+            return Ok(cached.clone());
+        }
+    }
+    let loaded = match entry()?.get_password() {
+        Ok(value) => serde_json::from_str(&value)
+            .map(Some)
+            .map_err(|_| CoreError::Probe("The saved GitHub login was not readable.".into()))?,
+        Err(keyring::Error::NoEntry) => None,
         Err(_) => {
             return Err(CoreError::Probe(
                 "Velocity could not read the GitHub login from the OS keychain.".into(),
             ));
         }
     };
-    serde_json::from_str(&value)
-        .map(Some)
-        .map_err(|_| CoreError::Probe("The saved GitHub login was not readable.".into()))
+    if let Ok(mut guard) = token_cache().lock() {
+        *guard = Some(loaded.clone());
+    }
+    Ok(loaded)
 }
 
 fn save_tokens(tokens: &StoredTokens) -> Result<(), CoreError> {
@@ -183,12 +196,21 @@ fn save_tokens(tokens: &StoredTokens) -> Result<(), CoreError> {
         .map_err(|_| CoreError::Probe("The GitHub login could not be saved.".into()))?;
     entry()?
         .set_password(&value)
-        .map_err(|_| CoreError::Probe("Velocity could not save the GitHub login in the OS keychain.".into()))
+        .map_err(|_| CoreError::Probe("Velocity could not save the GitHub login in the OS keychain.".into()))?;
+    if let Ok(mut guard) = token_cache().lock() {
+        *guard = Some(Some(tokens.clone()));
+    }
+    Ok(())
 }
 
 fn clear_tokens() -> Result<(), CoreError> {
     match entry()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(keyring::Error::NoEntry) => {
+            if let Ok(mut guard) = token_cache().lock() {
+                *guard = Some(None);
+            }
+            Ok(())
+        }
         Err(_) => Err(CoreError::Probe(
             "Velocity could not remove the GitHub login from the OS keychain.".into(),
         )),
@@ -549,5 +571,31 @@ mod tests {
     #[test]
     fn saves_repo_is_fixed() {
         assert_eq!(super::saves_repo_name(), "velocity-saves");
+    }
+
+    #[test]
+    fn load_tokens_uses_memory_cache() {
+        let sample = super::StoredTokens {
+            access_token: "tok".into(),
+            refresh_token: None,
+            expires_at: None,
+            username: "octocat".into(),
+        };
+        {
+            let mut guard = super::token_cache().lock().unwrap();
+            *guard = Some(Some(sample.clone()));
+        }
+        let loaded = super::load_tokens().expect("cached load").expect("some");
+        assert_eq!(loaded.username, "octocat");
+        assert_eq!(loaded.access_token, "tok");
+        {
+            let mut guard = super::token_cache().lock().unwrap();
+            *guard = Some(None);
+        }
+        assert!(super::load_tokens().expect("cached empty").is_none());
+        {
+            let mut guard = super::token_cache().lock().unwrap();
+            *guard = None;
+        }
     }
 }

@@ -125,6 +125,9 @@ export function GameSavesModal({ game, runtime, initialSaves, initialAction, onC
   const [action, setAction] = useState<string | null>(initialAction ?? null)
   const [job, setJob] = useState<SaveJob | null>(null)
   const [busy, setBusy] = useState(false)
+  const [batch, setBatch] = useState<{ index: number; total: number; name: string; completed: number } | null>(null)
+  const [retryState, setRetryState] = useState<{ seconds: number; saveName: string; reason: string } | null>(null)
+  const retryControlRef = useRef<((decision: 'retry' | 'stop') => void) | null>(null)
   const [savedAt, setSavedAt] = useState<{ label: string; path: string } | null>(null)
   const [sort, setSort] = useState<SaveSort>('name')
   const [error, setError] = useState<string | null>(null)
@@ -232,42 +235,101 @@ export function GameSavesModal({ game, runtime, initialSaves, initialAction, onC
     }
   }
 
+  function waitForRetry(saveName: string, reason: string): Promise<'retry' | 'stop'> {
+    return new Promise((resolve) => {
+      let remaining = 5
+      setRetryState({ seconds: remaining, saveName, reason })
+      const finish = (decision: 'retry' | 'stop') => {
+        window.clearInterval(timer)
+        retryControlRef.current = null
+        if (alive.current) {
+          setRetryState(null)
+        }
+        resolve(decision)
+      }
+      retryControlRef.current = finish
+      const timer = window.setInterval(() => {
+        if (!alive.current) {
+          finish('stop')
+          return
+        }
+        remaining -= 1
+        if (remaining <= 0) {
+          finish('retry')
+        } else {
+          setRetryState({ seconds: remaining, saveName, reason })
+        }
+      }, 1000)
+    })
+  }
+
   async function run(operation: string) {
     if (!runtime || chosen.length === 0 || busy) {
       return
     }
     setBusy(true)
     setError(null)
+    setSavedAt(null)
+    setRetryState(null)
+    setBatch(chosen.length > 1 ? { index: 1, total: chosen.length, name: chosen[0].saveName, completed: 0 } : null)
     setAction(operation)
     try {
-      for (const save of chosen) {
-        if (!alive.current) {
-          return
+      for (let i = 0; i < chosen.length; i += 1) {
+        const save = chosen[i]
+        let finished: SaveJob | null = null
+        while (alive.current) {
+          if (chosen.length > 1) {
+            setBatch({ index: i + 1, total: chosen.length, name: save.saveName, completed: i })
+          }
+          try {
+            const started = await startSaveJob({
+              saveId: save.id,
+              path: save.path,
+              source: save.source,
+              platform: save.platform,
+              titleName: save.titleName,
+              saveName: save.saveName,
+              operation,
+              accountId: operation === 'resign' ? accountHex : null,
+              titleId: operation === 'reregion' ? regionTitleId : null,
+            })
+            if (!alive.current) {
+              return
+            }
+            setJob(started)
+            const result = await waitUntilDone(started.id)
+            if (!alive.current || !result) {
+              return
+            }
+            if (result.state === 'cancelled') {
+              return
+            }
+            if (result.state === 'completed') {
+              finished = result
+              break
+            }
+            const reason = result.error || 'Velocity could not take the save.'
+            const decision = await waitForRetry(save.saveName, reason)
+            if (decision === 'stop' || !alive.current) {
+              setError(reason)
+              return
+            }
+            setError(null)
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err)
+            const decision = await waitForRetry(save.saveName, reason)
+            if (decision === 'stop' || !alive.current) {
+              setError(reason)
+              return
+            }
+            setError(null)
+          }
         }
-        const started = await startSaveJob({
-          saveId: save.id,
-          path: save.path,
-          source: save.source,
-          platform: save.platform,
-          titleName: save.titleName,
-          saveName: save.saveName,
-          operation,
-          accountId: operation === 'resign' ? accountHex : null,
-          titleId: operation === 'reregion' ? regionTitleId : null,
-        })
-        if (!alive.current) {
-          return
-        }
-        setJob(started)
-        const finished = await waitUntilDone(started.id)
         if (!alive.current || !finished) {
           return
         }
-        if (finished.state === 'failed' || finished.state === 'cancelled') {
-          return
-        }
-        if (finished.state !== 'completed') {
-          return
+        if (chosen.length > 1) {
+          setBatch({ index: i + 1, total: chosen.length, name: save.saveName, completed: i + 1 })
         }
         if (!finished.outputPath) {
           setError('Velocity finished, but the result did not come back.')
@@ -300,7 +362,9 @@ export function GameSavesModal({ game, runtime, initialSaves, initialAction, onC
         setError(err instanceof Error ? err.message : String(err))
       }
     } finally {
+      retryControlRef.current = null
       if (alive.current) {
+        setRetryState(null)
         setBusy(false)
       }
     }
@@ -352,6 +416,23 @@ export function GameSavesModal({ game, runtime, initialSaves, initialAction, onC
                 />
                 Select multiple
               </label>
+              {selectMultiple && visibleSaves.length > 0 ? (
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={visibleSaves.every((save) => checked.includes(save.id))}
+                    onChange={(event) => {
+                      const visibleIds = visibleSaves.map((save) => save.id)
+                      if (event.target.checked) {
+                        setChecked((current) => Array.from(new Set([...current, ...visibleIds])))
+                      } else {
+                        setChecked((current) => current.filter((id) => !visibleIds.includes(id)))
+                      }
+                    }}
+                  />
+                  Select all
+                </label>
+              ) : null}
               <label className="field">
                 Sort saves
                 <select value={sort} onChange={(event) => setSort(event.target.value as SaveSort)}>
@@ -504,17 +585,61 @@ export function GameSavesModal({ game, runtime, initialSaves, initialAction, onC
             className={
               job?.state === 'failed' || error
                 ? 'job-status is-bad'
-                : job?.state === 'completed'
+                : !busy && job?.state === 'completed'
                   ? 'job-status is-ok'
                   : 'job-status'
             }
             aria-live="polite"
           >
-            {running && job ? <Loading label={job.phase || 'Working on the save.'} /> : null}
-            {job && job.state === 'failed' && job.error ? <p className="error">{job.error}</p> : null}
-            {job && job.state === 'completed' ? (
+            {busy ? (
+              <>
+                {retryState ? (
+                  <div className="stack">
+                    <p className="error">{retryState.reason}</p>
+                    <p className="muted">
+                      Retrying {retryState.saveName} in {retryState.seconds}s…
+                    </p>
+                    <div className="btn-row">
+                      <button
+                        className="btn btn-small"
+                        type="button"
+                        onClick={() => retryControlRef.current?.('retry')}
+                      >
+                        Try again now
+                      </button>
+                      <button
+                        className="btn btn-small"
+                        type="button"
+                        onClick={() => retryControlRef.current?.('stop')}
+                      >
+                        Stop
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <Loading
+                    label={
+                      batch && batch.total > 1
+                        ? `Save ${batch.index} of ${batch.total} (${batch.name}): ${job?.phase || 'Working on the save.'}`
+                        : job?.phase || 'Working on the save.'
+                    }
+                  />
+                )}
+                {batch && batch.total > 1 && batch.completed > 0 ? (
+                  <p className="muted">
+                    Completed {batch.completed} of {batch.total} saves.
+                  </p>
+                ) : null}
+              </>
+            ) : null}
+            {!busy && job && job.state === 'failed' && job.error ? <p className="error">{job.error}</p> : null}
+            {!busy && job && job.state === 'completed' ? (
               <p>
-                <strong>{finishedLine(job.operation)}</strong>{' '}
+                <strong>
+                  {batch && batch.total > 1
+                    ? `${finishedLine(job.operation).replace(/\.$/, '')} (${batch.completed} of ${batch.total} saves).`
+                    : finishedLine(job.operation)}
+                </strong>{' '}
                 {savedAt ? (
                   <>
                     {savedAt.label} <PathLink path={savedAt.path} />

@@ -204,6 +204,24 @@ export async function startConsoleRestore(
   return invoke<RestoreStatus>('start_console_restore', { id, path, entryIds })
 }
 
+export async function listUploadFolderFiles(path: string): Promise<string[]> {
+  return invoke<string[]>('list_upload_folder_files', { path })
+}
+
+export async function startSingleSaveRestore(
+  id: string,
+  filePaths: string[],
+  titleId: string,
+  userId: string,
+): Promise<RestoreStatus> {
+  return invoke<RestoreStatus>('start_single_save_restore', {
+    id,
+    filePaths,
+    titleId,
+    userId,
+  })
+}
+
 export async function restoreStatus(): Promise<RestoreStatus> {
   return invoke<RestoreStatus>('restore_status')
 }

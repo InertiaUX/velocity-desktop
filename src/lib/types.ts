@@ -145,12 +145,25 @@ export type BackupStatus = {
   freeBytes: number | null
 }
 
+export type Ps5User = {
+  userId: string
+  name: string
+  onlineId: string | null
+}
+
+export type Ps5Title = {
+  titleId: string
+  titleName: string | null
+}
+
 export type BackupRun = {
   consoleId: string
   stamp: string
   path: string
   hasManifest: boolean
   saves: BackupChoice[]
+  users: Ps5User[]
+  titles: Ps5Title[]
 }
 
 export type SaveJob = {

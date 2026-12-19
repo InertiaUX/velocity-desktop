@@ -483,9 +483,14 @@ pub fn backup_folder_space(state: State<'_, CoreState>) -> Result<u64, String> {
 }
 
 #[tauri::command]
-pub fn list_backup_runs(state: State<'_, CoreState>) -> Result<Vec<BackupRun>, String> {
-    let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
-    backup::list_backup_runs(&conn).map_err(Into::into)
+pub async fn list_backup_runs(state: State<'_, CoreState>) -> Result<Vec<BackupRun>, String> {
+    let db_path = state.paths.db_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db::open(&db_path).map_err(String::from)?;
+        backup::list_backup_runs(&conn).map_err(String::from)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -509,6 +514,50 @@ pub fn start_console_restore(
             &conn,
             "backups",
             &format!("Started Data Transfer restore for {name}."),
+        )
+        .map_err(String::from)?;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn list_upload_folder_files(path: String) -> Result<Vec<String>, String> {
+    let candidate = std::path::PathBuf::from(&path);
+    if !candidate.is_absolute() {
+        return Err("Choose a folder from this computer.".into());
+    }
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|_| "That folder is not on this computer.".to_string())?;
+    let files = crate::core::dt_upload::collect_save_files(&canonical)?;
+    Ok(files
+        .into_iter()
+        .map(|item| item.to_string_lossy().into_owned())
+        .collect())
+}
+
+#[tauri::command]
+pub fn start_single_save_restore(
+    state: State<'_, CoreState>,
+    id: String,
+    file_paths: Vec<String>,
+    title_id: String,
+    user_id: String,
+) -> Result<RestoreStatus, String> {
+    let backup_active = state.backup.status().map_err(String::from)?.active;
+    let status = {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        state
+            .restore
+            .start_single_file(&conn, &id, &file_paths, &title_id, &user_id, backup_active)
+            .map_err(String::from)?
+    };
+    if let Some(name) = status.console_name.as_deref() {
+        let conn = state.db.lock().map_err(|_| CoreError::Lock)?;
+        activity::record(
+            &conn,
+            "backups",
+            &format!("Started single-save Data Transfer upload for {name}."),
         )
         .map_err(String::from)?;
     }

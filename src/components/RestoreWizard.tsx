@@ -2,11 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   cancelRestore,
   listBackupRuns,
+  listUploadFolderFiles,
+  pickFile,
+  pickFolder,
   restoreStatus,
   startConsoleRestore,
+  startSingleSaveRestore,
 } from '../lib/core'
 import { PathLink } from './PathLink'
-import type { BackupRun, ConsoleRecord, RestoreStatus } from '../lib/types'
+import type { BackupRun, ConsoleRecord, Ps5Title, Ps5User, RestoreStatus } from '../lib/types'
 
 type RestoreWizardProps = {
   console: ConsoleRecord
@@ -42,6 +46,10 @@ export function RestoreWizard({
 }: RestoreWizardProps) {
   const [runs, setRuns] = useState<BackupRun[]>([])
   const [picked, setPicked] = useState<string | null>(initialPath ?? null)
+  const [localFiles, setLocalFiles] = useState<string[]>([])
+  const [folderChoices, setFolderChoices] = useState<string[]>([])
+  const [titleId, setTitleId] = useState('')
+  const [userId, setUserId] = useState('')
   const [runsLoading, setRunsLoading] = useState(true)
   const [status, setStatus] = useState<RestoreStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -55,6 +63,31 @@ export function RestoreWizard({
     () => runs.filter((run) => run.hasManifest),
     [runs],
   )
+
+  const knownUsers = useMemo(() => {
+    const seen = new Map<string, Ps5User>()
+    for (const run of runs) {
+      for (const user of run.users) {
+        if (!seen.has(user.userId)) seen.set(user.userId, user)
+      }
+    }
+    return Array.from(seen.values())
+  }, [runs])
+
+  const knownTitles = useMemo(() => {
+    const seen = new Map<string, Ps5Title>()
+    for (const run of runs) {
+      for (const title of run.titles ?? []) {
+        const existing = seen.get(title.titleId)
+        if (!existing || (!existing.titleName && title.titleName)) {
+          seen.set(title.titleId, title)
+        }
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) =>
+      (a.titleName || a.titleId).localeCompare(b.titleName || b.titleId),
+    )
+  }, [runs])
 
   useEffect(() => {
     if (!runtime) {
@@ -85,7 +118,7 @@ export function RestoreWizard({
   }, [runtime, initialPath])
 
   useEffect(() => {
-    if (!runtime || !started || !picked) {
+    if (!runtime || !started || (!picked && localFiles.length === 0)) {
       return
     }
     let cancelled = false
@@ -95,7 +128,10 @@ export function RestoreWizard({
         timerRef.current = null
       }
     }
-    void startConsoleRestore(console.id, picked, entryIds)
+    const startPromise = localFiles.length > 0
+      ? startSingleSaveRestore(console.id, localFiles, titleId.trim(), userId.trim())
+      : startConsoleRestore(console.id, picked as string, entryIds)
+    void startPromise
       .then((next) => {
         generationRef.current = next.generation
         if (cancelled) {
@@ -143,7 +179,7 @@ export function RestoreWizard({
         void cancelRestore(generation).catch(() => undefined)
       }
     }
-  }, [console.id, picked, runtime, started, entryIds])
+  }, [console.id, picked, localFiles, titleId, userId, runtime, started, entryIds])
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -158,14 +194,58 @@ export function RestoreWizard({
   const done = Boolean(status?.done)
   const active = Boolean(status?.active)
   const pickedRun = runs.find((run) => run.path === picked)
-  const selectedGames = Array.from(new Set(
-    pickedRun?.saves
-      .filter((save) => entryIds.includes(save.id))
-      .map((save) => save.titleName?.trim() || save.titleId || save.title) ?? [],
-  ))
+  const selectedGames = localFiles.length > 0
+    ? (titleId.trim() ? [titleId.trim().toUpperCase()] : [])
+    : Array.from(new Set(
+        pickedRun?.saves
+          .filter((save) => entryIds.includes(save.id))
+          .map((save) => save.titleName?.trim() || save.titleId || save.title) ?? [],
+      ))
   const gameNotice = selectedGames.length === 0
     ? 'the selected game'
     : selectedGames.map((name) => `“${name}”`).join(', ')
+  const localTitleValid = /^(PPSA|CUSA)\d{5}$/i.test(titleId.trim())
+  const localUserValid = /^[0-9a-f]{8}$/i.test(userId.trim())
+  const canStart = localFiles.length > 0
+    ? Boolean(runtime && localTitleValid && localUserValid && confirmed)
+    : Boolean(runtime && picked && entryIds.length > 0 && confirmed)
+
+  async function handlePickLocalFile(kind: 'file' | 'folder') {
+    try {
+      const selected = kind === 'folder'
+        ? await pickFolder('Choose a save folder to upload')
+        : await pickFile('Choose a save file to upload')
+      if (!selected) return
+      if (kind === 'folder') {
+        const files = await listUploadFolderFiles(selected)
+        if (files.length === 1) {
+          setLocalFiles((current) => (current.includes(files[0]) ? current : [...current, files[0]]))
+          setFolderChoices([])
+        } else {
+          setFolderChoices(files)
+        }
+      } else {
+        setLocalFiles((current) => (current.includes(selected) ? current : [...current, selected]))
+      }
+      setPicked(null)
+      setEntryIds([])
+      setError(null)
+      if (!titleId.trim()) {
+        const titleMatch = selected.match(/(PPSA|CUSA)\d{5}/i)
+        if (titleMatch) {
+          setTitleId(titleMatch[0].toUpperCase())
+        }
+      }
+      if (!userId.trim()) {
+        const userMatch = selected.match(/user[\\/]home[\\/]([0-9a-f]{8})[\\/]/i)
+        if (userMatch) {
+          setUserId(userMatch[1].toLowerCase())
+        }
+      }
+    } catch (err: unknown) {
+      setError(commandFailure(err))
+    }
+  }
 
   return (
     <div className="modal-backdrop" role="presentation" onClick={onClose}>
@@ -178,11 +258,11 @@ export function RestoreWizard({
       >
         <p className="modal-step">Upload</p>
         <h2 id="restore-wizard-title">
-          {selectionMode === 'single-save' ? 'Upload one save' : 'Upload saves'}
+          {selectionMode === 'single-save' ? 'Upload save files' : 'Upload saves'}
         </h2>
         <p className="muted">
           {selectionMode === 'single-save'
-            ? `Upload will not work unless you delete the save for ${gameNotice} on the PlayStation first. If that save is still on the console, the upload will not work.`
+            ? `Upload will not work unless you delete the saves for ${gameNotice} on the PlayStation first. If those saves are still on the console, the upload will not work.`
             : `Upload will not work unless you delete the saves for ${gameNotice} on the PlayStation first. If those saves are still on the console, the upload will not work.`}
         </p>
         <p className="muted">
@@ -200,31 +280,218 @@ export function RestoreWizard({
         {!started ? (
           <div className="pair-panel">
             {selectionMode === 'single-save' ? (
-              runsLoading ? (
-                <p className="muted">Loading saves…</p>
-              ) : choices.every((run) => run.saves.length === 0) ? (
-                <p className="muted">No saves from finished backups are available yet. Download saves from a PlayStation first.</p>
-              ) : (
+              <div className="stack">
                 <fieldset className="stack">
-                  <legend>Choose one save</legend>
-                  {choices.flatMap((run) => run.saves.map((save) => (
-                    <label className="check-row" key={`${run.path}:${save.id}`}>
-                      <input
-                        type="radio"
-                        name="restore-single-save"
-                        checked={picked === run.path && entryIds.includes(save.id)}
-                        onChange={() => {
-                          setPicked(run.path)
-                          setEntryIds([save.id])
-                          setConfirmed(false)
+                  <legend>1. Choose save files or folders</legend>
+                  <div className="btn-row">
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={!runtime}
+                      onClick={() => void handlePickLocalFile('file')}
+                    >
+                      Add save file
+                    </button>
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={!runtime}
+                      onClick={() => void handlePickLocalFile('folder')}
+                    >
+                      Add save folder
+                    </button>
+                    {localFiles.length > 0 || folderChoices.length > 0 ? (
+                      <button
+                        className="btn btn-small"
+                        type="button"
+                        onClick={() => {
+                          setLocalFiles([])
+                          setFolderChoices([])
                           setError(null)
                         }}
-                      />
-                      {save.titleName || 'Game name not found'} · {save.titleId || save.title} · {save.owner} · {formatSize(save.size)} · {run.consoleId} · {run.stamp}
-                    </label>
-                  )))}
+                      >
+                        Clear all
+                      </button>
+                    ) : null}
+                  </div>
+                  {folderChoices.length > 0 ? (
+                    <div className="stack">
+                      <span className="muted">Select the saves to upload from this folder:</span>
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={folderChoices.every((file) => localFiles.includes(file))}
+                          onChange={(event) => {
+                            if (event.target.checked) {
+                              setLocalFiles((current) => {
+                                const next = new Set(current)
+                                for (const file of folderChoices) next.add(file)
+                                return Array.from(next)
+                              })
+                            } else {
+                              setLocalFiles((current) =>
+                                current.filter((item) => !folderChoices.includes(item)),
+                              )
+                            }
+                            setError(null)
+                          }}
+                        />
+                        Select all
+                      </label>
+                      {folderChoices.map((filePath) => {
+                        const shortName = filePath.split(/[\\/]/).pop() || filePath
+                        const checked = localFiles.includes(filePath)
+                        return (
+                          <label className="check-row" key={filePath} title={filePath}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(event) => {
+                                setLocalFiles((current) =>
+                                  event.target.checked
+                                    ? (current.includes(filePath) ? current : [...current, filePath])
+                                    : current.filter((item) => item !== filePath),
+                                )
+                                setError(null)
+                              }}
+                            />
+                            <span className="path">{shortName}</span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  ) : localFiles.length > 0 ? (
+                    <div className="stack">
+                      {localFiles.map((filePath) => {
+                        const shortName = filePath.split(/[\\/]/).pop() || filePath
+                        return (
+                          <div className="btn-row" key={filePath} style={{ justifyContent: 'space-between' }}>
+                            <span className="path" title={filePath}>{shortName}</span>
+                            <button
+                              className="btn btn-small"
+                              type="button"
+                              onClick={() => {
+                                setLocalFiles((current) => current.filter((item) => item !== filePath))
+                                setError(null)
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <p className="muted">Add one or more save files (or pick a folder to choose saves from) for the same game and user.</p>
+                  )}
                 </fieldset>
-              )
+                {localFiles.length > 0 ? (
+                  <fieldset className="stack">
+                    <legend>2. Target game and PS5 user</legend>
+                    {knownTitles.length > 0 ? (
+                      <label className="stack">
+                        <span>Game (from your downloads)</span>
+                        <select
+                          className="field"
+                          value={knownTitles.some((item) => item.titleId === titleId.trim().toUpperCase()) ? titleId.trim().toUpperCase() : ''}
+                          onChange={(event) => {
+                            if (event.target.value) setTitleId(event.target.value)
+                            setError(null)
+                          }}
+                        >
+                          <option value="">Choose a game</option>
+                          {knownTitles.map((item) => (
+                            <option key={item.titleId} value={item.titleId}>
+                              {item.titleName ? `${item.titleName} · ${item.titleId}` : item.titleId}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                    <label className="stack">
+                      <span>Title ID (required, e.g. PPSA01234 or CUSA00000)</span>
+                      <input
+                        className="field"
+                        type="text"
+                        value={titleId}
+                        onChange={(event) => {
+                          setTitleId(event.target.value.toUpperCase())
+                          setError(null)
+                        }}
+                        placeholder="PPSA01234"
+                        maxLength={9}
+                      />
+                    </label>
+                    {knownUsers.length > 0 ? (
+                      <label className="stack">
+                        <span>PS5 user (from your downloads)</span>
+                        <select
+                          className="field"
+                          value={knownUsers.some((user) => user.userId === userId) ? userId : ''}
+                          onChange={(event) => {
+                            if (event.target.value) setUserId(event.target.value)
+                            setError(null)
+                          }}
+                        >
+                          <option value="">Choose a user</option>
+                          {knownUsers.map((user) => (
+                            <option key={user.userId} value={user.userId}>
+                              {user.name} · {user.userId}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : null}
+                    <label className="stack">
+                      <span>PS5 user ID (required, 8 hex characters)</span>
+                      <input
+                        className="field"
+                        type="text"
+                        value={userId}
+                        onChange={(event) => {
+                          setUserId(event.target.value)
+                          setError(null)
+                        }}
+                        placeholder="Pick a user above"
+                        maxLength={8}
+                      />
+                    </label>
+                  </fieldset>
+                ) : null}
+                {localFiles.length === 0 && runsLoading ? (
+                  <p className="muted">Loading saves from backups…</p>
+                ) : localFiles.length === 0 && choices.some((run) => run.saves.length > 0) ? (
+                  <fieldset className="stack">
+                    <legend>Or choose saves from a finished backup</legend>
+                    {choices.flatMap((run) => run.saves.map((save) => {
+                      const checked = picked === run.path && entryIds.includes(save.id)
+                      return (
+                        <label className="check-row" key={`${run.path}:${save.id}`}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(event) => {
+                              setLocalFiles([])
+                              if (picked !== run.path) {
+                                setPicked(run.path)
+                                setEntryIds(event.target.checked ? [save.id] : [])
+                              } else {
+                                setEntryIds((current) =>
+                                  event.target.checked
+                                    ? [...current, save.id]
+                                    : current.filter((id) => id !== save.id),
+                                )
+                              }
+                              setError(null)
+                            }}
+                          />
+                          {save.titleName || 'Game name not found'} · {save.titleId || save.title} · {save.owner} · {formatSize(save.size)} · {run.consoleId} · {run.stamp}
+                        </label>
+                      )
+                    }))}
+                  </fieldset>
+                ) : null}
+              </div>
             ) : (
               <>
                 {initialPath ? (
@@ -241,7 +508,6 @@ export function RestoreWizard({
                       const path = event.target.value || null
                       setPicked(path)
                       setEntryIds(runs.find((run) => run.path === path)?.saves.map((save) => save.id) ?? [])
-                      setConfirmed(false)
                     }}
                     aria-label="Backup to restore"
                   >
@@ -257,10 +523,19 @@ export function RestoreWizard({
                 {pickedRun ? (
                   <fieldset className="stack">
                     <legend>Saves to upload</legend>
-                    <button className="btn btn-small" type="button" onClick={() => { setEntryIds(pickedRun.saves.map((save) => save.id)); setConfirmed(false) }}>Select all</button>
+                    <label className="check-row">
+                      <input
+                        type="checkbox"
+                        checked={pickedRun.saves.length > 0 && pickedRun.saves.every((save) => entryIds.includes(save.id))}
+                        onChange={(event) => {
+                          setEntryIds(event.target.checked ? pickedRun.saves.map((save) => save.id) : [])
+                        }}
+                      />
+                      Select all
+                    </label>
                     {pickedRun.saves.map((save) => (
                       <label className="check-row" key={save.id}>
-                        <input type="checkbox" checked={entryIds.includes(save.id)} onChange={(event) => { setEntryIds((current) => event.target.checked ? [...current, save.id] : current.filter((id) => id !== save.id)); setConfirmed(false) }} />
+                        <input type="checkbox" checked={entryIds.includes(save.id)} onChange={(event) => { setEntryIds((current) => event.target.checked ? [...current, save.id] : current.filter((id) => id !== save.id)) }} />
                         {save.titleName || 'Game name not found'} · {save.titleId || save.title} · {save.owner} · {formatSize(save.size)}
                       </label>
                     ))}
@@ -307,7 +582,7 @@ export function RestoreWizard({
             <button
               className="btn"
               type="button"
-              disabled={!runtime || !picked || entryIds.length === 0 || !confirmed}
+              disabled={!canStart}
               onClick={() => setStarted(true)}
             >
               Start upload

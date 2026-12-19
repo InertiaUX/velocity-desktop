@@ -231,7 +231,7 @@ export function DataTransferPage() {
           ) : (
             <>
               <p className="muted">
-                On {chosen.name}, open Settings, System, System Software, Data Transfer, and select {computerName}. You can upload a finished backup or choose one save from your finished backups. Velocity shows the save replacement warning before anything is sent.
+                On {chosen.name}, open Settings, System, System Software, Data Transfer, and select {computerName}. You can upload a finished backup or choose one save file from this device. Velocity shows the save replacement warning before anything is sent.
               </p>
               <div className="btn-row">
                 <button
@@ -250,7 +250,7 @@ export function DataTransferPage() {
                 <button
                   className="btn"
                   type="button"
-                  disabled={!runtime || !runs.some((run) => run.hasManifest && run.saves.length > 0)}
+                  disabled={!runtime}
                   onClick={() => {
                     setFlow(null)
                     setUploadPath(null)
@@ -258,7 +258,7 @@ export function DataTransferPage() {
                     setUploadOpen(true)
                   }}
                 >
-                  Choose one save
+                  Choose save files
                 </button>
               </div>
             </>
@@ -319,6 +319,11 @@ export function DataTransferPage() {
                 </span>
                 <span className="muted">
                   <PathLink path={run.path} />
+                </span>
+                <span className="muted">
+                  Local users: {run.users.length > 0
+                    ? run.users.map((user) => `${user.name} (${user.userId})`).join(', ')
+                    : 'none listed'}
                 </span>
                 {run.hasManifest ? (
                   <button

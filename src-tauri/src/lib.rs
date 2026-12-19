@@ -96,6 +96,8 @@ pub fn run() {
             commands::confirm_console_backup,
             commands::list_backup_runs,
             commands::start_console_restore,
+            commands::list_upload_folder_files,
+            commands::start_single_save_restore,
             commands::restore_status,
             commands::cancel_restore,
             commands::start_save_job,

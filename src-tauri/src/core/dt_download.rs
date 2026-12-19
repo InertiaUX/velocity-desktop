@@ -15,6 +15,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::activity;
 use super::db;
 use super::dt_session::{
     COMMAND_PORT, DATA_PORT, DtChannel, firmware_body_value, protocol_version_for_firmware,
@@ -448,6 +449,7 @@ pub fn download_all(
 
     let mut choices = list_save_choices(&output_dir.join("metadata.db"))?;
     fill_choice_names(&mut choices, db_path);
+    record_users(&output_dir.join("metadata.db"), db_path);
     let copied = copy_chosen_saves(&mut data, output_dir, stop, progress, &mut choices);
     let disconnect = disconnect_command(&mut command);
     let (entries, cancelled) = match copied {
@@ -823,26 +825,29 @@ pub fn list_save_choices(metadata_db: &Path) -> Result<Vec<SaveChoice>, String> 
 }
 
 fn fill_choice_names(choices: &mut [SaveChoice], db_path: Option<&Path>) {
+    let conn = db_path.and_then(|path| db::open(path).ok());
+    fill_choice_names_with_conn(choices, conn.as_ref());
+}
+
+pub fn fill_choice_names_with_conn(choices: &mut [SaveChoice], conn: Option<&Connection>) {
     let mut names = HashMap::new();
-    if let Some(db_path) = db_path {
-        if let Ok(conn) = db::open(db_path) {
-            if let Ok(saves) = library::list(&conn) {
-                for save in saves {
-                    let Some(title_id) =
-                        save.title_id.filter(|value| sfo::looks_like_title_id(value))
-                    else {
-                        continue;
-                    };
-                    if !library::is_readable_name(&save.title_name)
-                        || save.title_name.eq_ignore_ascii_case(&title_id)
-                        || sfo::looks_like_title_id(&save.title_name)
-                    {
-                        continue;
-                    }
-                    names
-                        .entry(title_id.to_ascii_uppercase())
-                        .or_insert(save.title_name);
+    if let Some(conn) = conn {
+        if let Ok(saves) = library::list(conn) {
+            for save in saves {
+                let Some(title_id) =
+                    save.title_id.filter(|value| sfo::looks_like_title_id(value))
+                else {
+                    continue;
+                };
+                if !library::is_readable_name(&save.title_name)
+                    || save.title_name.eq_ignore_ascii_case(&title_id)
+                    || sfo::looks_like_title_id(&save.title_name)
+                {
+                    continue;
                 }
+                names
+                    .entry(title_id.to_ascii_uppercase())
+                    .or_insert(save.title_name);
             }
         }
     }
@@ -938,6 +943,130 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
         Err(_) => return false,
     };
     rows.flatten().any(|name| name.eq_ignore_ascii_case(column))
+}
+
+/// A local PS5 user from the console catalogue. `user_id` is the 8-digit hex
+/// folder name the console uses under `/user/home/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ps5User {
+    pub user_id: String,
+    pub name: String,
+    pub online_id: Option<String>,
+}
+
+/// A unique PlayStation Title ID seen in a console catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ps5Title {
+    pub title_id: String,
+    pub title_name: Option<String>,
+}
+
+/// Deduplicates Title IDs from a resolved catalogue choice list.
+pub fn list_titles(choices: &[SaveChoice]) -> Vec<Ps5Title> {
+    let mut seen: Vec<Ps5Title> = Vec::new();
+    for choice in choices {
+        let Some(raw_id) = choice.title_id.as_deref() else {
+            continue;
+        };
+        let title_id = raw_id.trim().to_ascii_uppercase();
+        if !sfo::looks_like_title_id(&title_id) {
+            continue;
+        }
+        if let Some(existing) = seen.iter_mut().find(|item| item.title_id == title_id) {
+            if existing.title_name.is_none() && choice.title_name.is_some() {
+                existing.title_name = choice.title_name.clone();
+            }
+            continue;
+        }
+        seen.push(Ps5Title {
+            title_id,
+            title_name: choice.title_name.clone(),
+        });
+    }
+    seen.sort_by(|left, right| {
+        let left_label = left
+            .title_name
+            .as_deref()
+            .unwrap_or(&left.title_id)
+            .to_ascii_lowercase();
+        let right_label = right
+            .title_name
+            .as_deref()
+            .unwrap_or(&right.title_id)
+            .to_ascii_lowercase();
+        left_label
+            .cmp(&right_label)
+            .then(left.title_id.cmp(&right.title_id))
+    });
+    seen
+}
+
+/// Local users listed in a downloaded catalogue. Read-only and never fails:
+/// a missing or odd table just means no users.
+pub fn list_users(metadata_db: &Path) -> Vec<Ps5User> {
+    let Ok(conn) = Connection::open(metadata_db) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) =
+        conn.prepare("SELECT user_id, user_name, online_id FROM user_info_tbl")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        let id: i64 = row.get(0)?;
+        let name: Option<String> = row.get(1).ok().flatten();
+        let online_id: Option<String> = row.get(2).ok().flatten();
+        Ok((id, name, online_id))
+    }) else {
+        return Vec::new();
+    };
+    let mut users: Vec<Ps5User> = Vec::new();
+    for (id, name, online_id) in rows.flatten() {
+        if id < 0 {
+            continue;
+        }
+        let user_id = format!("{:08x}", id as u64);
+        if users.iter().any(|user| user.user_id == user_id) {
+            continue;
+        }
+        let name = name
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "Unnamed user".into());
+        let online_id = online_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        users.push(Ps5User {
+            user_id,
+            name,
+            online_id,
+        });
+    }
+    users
+}
+
+/// Writes the local users from a fresh download to the activity log so the
+/// user can match the folder ID to their account later.
+fn record_users(metadata_db: &Path, db_path: Option<&Path>) {
+    let Some(db_path) = db_path else {
+        return;
+    };
+    let users = list_users(metadata_db);
+    let message = if users.is_empty() {
+        "Save catalogue received. No local PS5 users were listed in this catalogue.".to_string()
+    } else {
+        let listed = users
+            .iter()
+            .map(|user| format!("{} (user ID {})", user.name, user.user_id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("Save catalogue received. Local PS5 users: {listed}.")
+    };
+    if let Ok(conn) = db::open(db_path) {
+        let _ = activity::record(&conn, "backups", &message);
+    }
 }
 
 fn load_user_names(conn: &Connection) -> HashMap<u64, String> {
@@ -1164,6 +1293,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list_save_entry_ids(&db).unwrap(), vec![4, 9]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lists_local_users_with_hex_folder_ids() {
+        let dir = std::env::temp_dir().join(format!("velocity-dt-users-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("metadata.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE user_info_tbl (user_id INTEGER, user_name TEXT, login_id TEXT, online_id TEXT);
+             INSERT INTO user_info_tbl VALUES (287454020, ' Player ', 'login-secret', 'online');
+             INSERT INTO user_info_tbl VALUES (287454020, 'Duplicate', '', '');
+             INSERT INTO user_info_tbl VALUES (-1, 'Bad', '', '');
+             INSERT INTO user_info_tbl VALUES (16, '', '', 'Guest');",
+        )
+        .unwrap();
+        drop(conn);
+        let users = list_users(&db);
+        assert_eq!(
+            users,
+            vec![
+                Ps5User {
+                    user_id: "11223344".into(),
+                    name: "Player".into(),
+                    online_id: Some("online".into()),
+                },
+                Ps5User {
+                    user_id: "00000010".into(),
+                    name: "Unnamed user".into(),
+                    online_id: Some("Guest".into()),
+                },
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -14,7 +14,8 @@ type QuickTask = 'encrypt' | 'decrypt' | 'resign'
 type QuickTaskSave = {
   action: QuickTask
   game: ReturnType<typeof groupByGame>[number]
-  save: LibrarySave
+  initialSaves?: LibrarySave[]
+  keyId: string
 }
 
 function parentPath(path: string): string | null {
@@ -22,9 +23,14 @@ function parentPath(path: string): string | null {
   return slash > 0 ? path.slice(0, slash) : null
 }
 
-function samePath(left: string, right: string): boolean {
-  const normalize = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\/private/, '')
-  return normalize(left) === normalize(right)
+function normalizePath(path: string): string {
+  return path.replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\/private/, '')
+}
+
+function isSameOrInside(candidate: string, root: string): boolean {
+  const left = normalizePath(candidate)
+  const right = normalizePath(root)
+  return left === right || left.startsWith(`${right}/`)
 }
 
 export function OverviewPage() {
@@ -62,21 +68,33 @@ export function OverviewPage() {
       }
       const importedPath = await importLibrarySave(sourcePath)
       const saves = await listLibrary()
-      const save = saves.find((item) => samePath(item.path, importedPath))
-      if (!save) {
-        throw new Error('Velocity could not identify a save at that location. Choose a save image or a folder containing one save.')
+      const matched = saves.filter((item) => isSameOrInside(item.path, importedPath))
+      if (matched.length === 0) {
+        throw new Error('Velocity could not identify any saves at that location. Choose a save image or a folder containing saves.')
       }
-      if (quickTask === 'encrypt' && save.seal === 'encrypted') {
-        throw new Error('That save is already encrypted. Choose a decrypted save to encrypt.')
+      const eligible = matched.filter((save) => {
+        if (quickTask === 'encrypt') return save.seal !== 'encrypted'
+        if (quickTask === 'decrypt') return save.seal !== 'decrypted'
+        return true
+      })
+      if (eligible.length === 0) {
+        throw new Error(
+          quickTask === 'encrypt'
+            ? 'Those saves are already encrypted. Choose a decrypted save to encrypt.'
+            : 'Those saves are already decrypted. Choose an encrypted save to decrypt.',
+        )
       }
-      if (quickTask === 'decrypt' && save.seal === 'decrypted') {
-        throw new Error('That save is already decrypted. Choose an encrypted save to decrypt.')
+      const firstGroup = groupByGame(eligible)[0]
+      if (!firstGroup) {
+        throw new Error('Velocity could not identify those saves. Choose a save image or save folder.')
       }
-      const game = groupByGame([save])[0]
-      if (!game) {
-        throw new Error('Velocity could not identify that save. Choose a save image or save folder.')
-      }
-      setQuickTaskSave({ action: quickTask, game, save })
+      const game = eligible.length === 1 ? firstGroup : { ...firstGroup, saves: eligible }
+      setQuickTaskSave({
+        action: quickTask,
+        game,
+        initialSaves: eligible.length === 1 ? [eligible[0]] : undefined,
+        keyId: eligible.map((item) => item.id).join(','),
+      })
       setQuickTask(null)
     } catch (err) {
       setQuickTaskError(err instanceof Error ? err.message : String(err))
@@ -218,10 +236,10 @@ export function OverviewPage() {
       ) : null}
       {quickTaskSave ? (
         <GameSavesModal
-          key={`${quickTaskSave.save.id}-${quickTaskSave.action}`}
+          key={`${quickTaskSave.keyId}-${quickTaskSave.action}`}
           game={quickTaskSave.game}
           runtime={Boolean(runtime)}
-          initialSaves={[quickTaskSave.save]}
+          initialSaves={quickTaskSave.initialSaves}
           initialAction={quickTaskSave.action}
           onClose={() => setQuickTaskSave(null)}
         />

@@ -1,6 +1,6 @@
 [package]
 name = "velocity-desktop"
-version = "0.2.1"
+version = "0.2.2"
 description = "Velocity Desktop, the local control panel for PlayStation save management"
 authors = ["Inertia Interactive"]
 edition = "2024"
@@ -24,6 +24,7 @@ serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 if-addrs = "0.16"
+socket2 = "0.6"
 sha2 = "0.10"
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

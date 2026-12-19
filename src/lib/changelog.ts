@@ -5,6 +5,16 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.2.2',
+    notes: [
+      'Data Transfer uploads can now send one or more save files or folders from this computer, with automatic PS5 save filename normalization and IPv6 link-local support.',
+      'Local PS5 users and Title IDs are logged from your downloads and shown as dropdowns when uploading saves.',
+      'Quick Tasks supports choosing a folder with multiple saves, shows per-save batch progress, and automatically retries a failed save after 5 seconds without re-running completed saves.',
+      'Save selection menus include a Select all checkbox, and confirmation checkboxes stay checked while you edit fields.',
+      'Community and Settings no longer ask for your macOS password every time you open them.',
+    ],
+  },
+  {
     version: '0.2.1',
     notes: [
       'Re-signing a decrypted PS5 save folder works with current Velocity engines again.',

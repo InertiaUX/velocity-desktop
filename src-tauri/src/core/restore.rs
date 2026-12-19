@@ -11,7 +11,8 @@ use serde::Serialize;
 
 use super::backup;
 use super::consoles;
-use super::dt_upload::{self, UploadProgress, UploadTarget};
+use super::dt_download;
+use super::dt_upload::{self, UploadProgress, UploadSource, UploadTarget};
 use super::pairing;
 use super::paths::path_to_string;
 use super::settings;
@@ -84,25 +85,98 @@ impl RestoreRuntime {
         if selected_entry_ids.is_empty() {
             return Err(CoreError::InvalidSetting("Choose at least one save to upload.".into()));
         }
-        if backup_active {
-            return Err(CoreError::InvalidConsole(
-                "A backup is already running. Wait for it to finish before restoring.".into(),
-            ));
-        }
-        let console = consoles::get(conn, console_id)?.ok_or_else(|| {
-            CoreError::InvalidConsole("That console is not in the local registry.".into())
-        })?;
-        if console.kind != "playstation" || console.link_state != "linked" {
-            return Err(CoreError::InvalidConsole(
-                "Pair this PlayStation before restoring saves.".into(),
-            ));
-        }
-        let _prefix = consoles::approval_prefix(conn, console_id)?.ok_or_else(|| {
-            CoreError::InvalidConsole(
-                "This PlayStation has no saved pairing prefix for Data Transfer.".into(),
-            )
-        })?;
+        let console = require_paired_console(conn, console_id, backup_active)?;
         let backup_dir = require_backup_dir(conn, backup_path)?;
+        let display_path = path_to_string(&backup_dir);
+        self.start_with_source(
+            conn,
+            console,
+            display_path,
+            UploadSource::Backup {
+                backup_dir,
+                selected_entry_ids,
+            },
+        )
+    }
+
+    pub fn start_single_file(
+        &self,
+        conn: &Connection,
+        console_id: &str,
+        file_paths: &[String],
+        title_id: &str,
+        user_id: &str,
+        backup_active: bool,
+    ) -> Result<RestoreStatus, CoreError> {
+        let console = require_paired_console(conn, console_id, backup_active)?;
+        if file_paths.is_empty() {
+            return Err(CoreError::InvalidPath(
+                "Choose at least one save file or folder from this computer.".into(),
+            ));
+        }
+        let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut first_canonical: Option<PathBuf> = None;
+        for file_path in file_paths {
+            let candidate = PathBuf::from(file_path);
+            if !candidate.is_absolute() {
+                return Err(CoreError::InvalidPath(
+                    "Choose a save file from this computer.".into(),
+                ));
+            }
+            let canonical = candidate.canonicalize().map_err(|_| {
+                CoreError::InvalidPath("That save is not on this computer.".into())
+            })?;
+            if first_canonical.is_none() {
+                first_canonical = Some(canonical.clone());
+            }
+            for item in dt_upload::collect_save_files(&canonical).map_err(CoreError::InvalidPath)? {
+                if seen.insert(item.clone()) {
+                    files.push(item);
+                }
+            }
+        }
+        let title = title_id.trim().to_ascii_uppercase();
+        if title.len() != 9
+            || !(title.starts_with("PPSA") || title.starts_with("CUSA"))
+            || !title[4..].chars().all(|c| c.is_ascii_digit())
+        {
+            return Err(CoreError::InvalidSetting(
+                "Enter a valid PlayStation Title ID (for example PPSA01234 or CUSA00000).".into(),
+            ));
+        }
+        let uid = user_id.trim().to_ascii_lowercase();
+        if uid.len() != 8 || !uid.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(CoreError::InvalidSetting(
+                "Choose the PS5 user this save belongs to. Download from this PS5 first if the list is empty.".into(),
+            ));
+        }
+        let template = catalogue_for_user(conn, &console.id, &uid)?;
+        let display_path = match first_canonical {
+            Some(first) if files.len() == 1 => path_to_string(&first),
+            Some(first) => format!("{} (+{} more)", path_to_string(&first), files.len() - 1),
+            None => String::new(),
+        };
+        self.start_with_source(
+            conn,
+            console,
+            display_path,
+            UploadSource::SingleFile {
+                files,
+                title_id: title,
+                user_id: uid,
+                template,
+            },
+        )
+    }
+
+    fn start_with_source(
+        &self,
+        conn: &Connection,
+        console: consoles::ConsoleRecord,
+        display_path: String,
+        source: UploadSource,
+    ) -> Result<RestoreStatus, CoreError> {
         let key_source = pairing::key_source_for_console(conn, &console)?.ok_or_else(|| {
             CoreError::InvalidConsole("Velocity could not find a key source for this restore.".into())
         })?;
@@ -111,7 +185,7 @@ impl RestoreRuntime {
         })?;
         let bind_ip = pairing::local_ipv4_for(ps5_ip)?;
         let host_id = pairing::local_host_id(conn)?;
-        let sockets = dt_upload::bind_upload_ports()?;
+        let sockets = dt_upload::bind_upload_ports(bind_ip)?;
 
         self.cancel(None)?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -127,7 +201,7 @@ impl RestoreRuntime {
                 completed_entries: 0,
                 total_entries: 0,
                 bytes_sent: 0,
-                backup_path: Some(path_to_string(&backup_dir)),
+                backup_path: Some(display_path),
                 error: None,
                 done: false,
                 generation,
@@ -146,9 +220,8 @@ impl RestoreRuntime {
             bind_ip,
             host_id,
             firmware,
-            backup_dir,
+            source,
             host_name,
-            selected_entry_ids,
         };
         let stop = Arc::clone(&session.stop);
         let handle = thread::spawn(move || {
@@ -249,6 +322,74 @@ fn set_status(session: &RestoreSession, update: impl FnOnce(&mut RestoreStatus))
     if let Ok(mut status) = session.status.lock() {
         update(&mut status);
     }
+}
+
+/// Newest downloaded catalogue that lists `user_id`, preferring downloads from
+/// the target console. The upload reuses its schema and the user's real row.
+fn catalogue_for_user(
+    conn: &Connection,
+    console_id: &str,
+    user_id: &str,
+) -> Result<PathBuf, CoreError> {
+    let root = backup::backup_root(conn)?;
+    let mut candidates: Vec<(bool, String, PathBuf)> = Vec::new();
+    if let Ok(consoles) = std::fs::read_dir(&root) {
+        for console_entry in consoles.flatten() {
+            let console_path = console_entry.path();
+            if !console_path.is_dir() {
+                continue;
+            }
+            let same_console = console_entry.file_name().to_string_lossy() == console_id;
+            let Ok(stamps) = std::fs::read_dir(&console_path) else {
+                continue;
+            };
+            for stamp_entry in stamps.flatten() {
+                let metadata = stamp_entry.path().join("metadata.db");
+                if metadata.is_file() {
+                    let stamp = stamp_entry.file_name().to_string_lossy().into_owned();
+                    candidates.push((same_console, stamp, metadata));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
+    for (_, _, metadata) in candidates {
+        if dt_download::list_users(&metadata)
+            .iter()
+            .any(|user| user.user_id == user_id)
+        {
+            return Ok(metadata);
+        }
+    }
+    Err(CoreError::InvalidSetting(format!(
+        "Velocity has no download that lists PS5 user {user_id}. Download from this PS5 first so Velocity can use its save catalogue."
+    )))
+}
+
+fn require_paired_console(
+    conn: &Connection,
+    console_id: &str,
+    backup_active: bool,
+) -> Result<consoles::ConsoleRecord, CoreError> {
+    if backup_active {
+        return Err(CoreError::InvalidConsole(
+            "A backup is already running. Wait for it to finish before restoring.".into(),
+        ));
+    }
+    let console = consoles::get(conn, console_id)?.ok_or_else(|| {
+        CoreError::InvalidConsole("That console is not in the local registry.".into())
+    })?;
+    if console.kind != "playstation" || console.link_state != "linked" {
+        return Err(CoreError::InvalidConsole(
+            "Pair this PlayStation before restoring saves.".into(),
+        ));
+    }
+    let _prefix = consoles::approval_prefix(conn, console_id)?.ok_or_else(|| {
+        CoreError::InvalidConsole(
+            "This PlayStation has no saved pairing prefix for Data Transfer.".into(),
+        )
+    })?;
+    Ok(console)
 }
 
 fn require_backup_dir(conn: &Connection, backup_path: &str) -> Result<PathBuf, CoreError> {

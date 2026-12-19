@@ -612,19 +612,34 @@ pub fn list_backup_runs(conn: &Connection) -> Result<Vec<BackupRun>, CoreError> 
                 continue;
             }
             let stamp = stamp_entry.file_name().to_string_lossy().into_owned();
-            let has_manifest = stamp_path.join("manifest.json").is_file()
-                && stamp_path.join("metadata.db").is_file();
-            let saves = if stamp_path.join("metadata.db").is_file() {
-                dt_download::list_save_choices(&stamp_path.join("metadata.db")).unwrap_or_default()
+            let manifest_path = stamp_path.join("manifest.json");
+            let metadata_path = stamp_path.join("metadata.db");
+            let has_manifest = manifest_path.is_file() && metadata_path.is_file();
+            let (mut saves, users) = if metadata_path.is_file() {
+                (
+                    dt_download::list_save_choices(&metadata_path).unwrap_or_default(),
+                    dt_download::list_users(&metadata_path),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
+            dt_download::fill_choice_names_with_conn(&mut saves, None);
+            let titles = dt_download::list_titles(&saves);
+            if has_manifest {
+                if let Ok(bytes) = fs::read(&manifest_path) {
+                    if let Ok(root) = serde_json::from_slice::<dt_download::RootManifest>(&bytes) {
+                        saves.retain(|save| root.entry_ids.contains(&save.id));
+                    }
+                }
+            }
             runs.push(BackupRun {
                 console_id: console_id.clone(),
                 stamp,
                 path: path_to_string(&stamp_path),
                 has_manifest,
                 saves,
+                users,
+                titles,
             });
         }
     }
@@ -640,6 +655,8 @@ pub struct BackupRun {
     pub path: String,
     pub has_manifest: bool,
     pub saves: Vec<SaveChoice>,
+    pub users: Vec<dt_download::Ps5User>,
+    pub titles: Vec<dt_download::Ps5Title>,
 }
 
 #[cfg(test)]
