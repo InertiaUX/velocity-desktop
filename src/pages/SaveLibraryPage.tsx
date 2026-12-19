@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { useLocation } from 'react-router'
 import { EmptyState } from '../components/EmptyState'
 import { GameSavesModal } from '../components/GameSavesModal'
 import { Loading } from '../components/Loading'
 import { PathLink } from '../components/PathLink'
-import { importLibrarySave, listLibrary, pickFile, pickFolder } from '../lib/core'
+import { importLibrarySave, listBackupRuns, listLibrary, pickFile, pickFolder } from '../lib/core'
 import { groupByGame, isUnknownGame, UNKNOWN_GAME_KEY } from '../lib/library'
-import type { LibrarySave } from '../lib/types'
+import type { BackupRun, LibrarySave } from '../lib/types'
 import { useDesktop } from '../state/context'
 
 function sameSavePath(left: string, right: string) {
@@ -14,17 +15,26 @@ function sameSavePath(left: string, right: string) {
   return clean(left) === clean(right)
 }
 
+function formatSize(size: number): string {
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`
+  return `${(size / (1024 * 1024 * 1024)).toFixed(1)} GB`
+}
+
 export function SaveLibraryPage() {
   const { runtime, status, saveSettings } = useDesktop()
   const libraryPath = status?.settings.libraryPath
   const backupPath = status?.settings.backupPath
   const [saves, setSaves] = useState<LibrarySave[]>([])
+  const [backupRuns, setBackupRuns] = useState<BackupRun[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selectedGame, setSelectedGame] = useState<string | null>(null)
   const [loading, setLoading] = useState(runtime)
   const [added, setAdded] = useState(0)
   const [dropping, setDropping] = useState(false)
+  const location = useLocation()
   const queryKey = `${runtime}:${libraryPath ?? ''}`
   const [seenQuery, setSeenQuery] = useState(queryKey)
   if (seenQuery !== queryKey) {
@@ -36,15 +46,29 @@ export function SaveLibraryPage() {
   const openGame = games.find((game) => game.key === selectedGame) ?? null
 
   useEffect(() => {
+    const state = location.state as { openedSavePath?: string; openedSaveError?: string } | null
+    if (state?.openedSaveError) setError(state.openedSaveError)
+    const path = state?.openedSavePath
+    if (!path) return
+    const save = saves.find((item) => sameSavePath(item.path, path))
+    if (save) setSelectedGame(save.titleId?.trim().toLowerCase() || UNKNOWN_GAME_KEY)
+  }, [location.state, saves])
+
+  useEffect(() => {
     if (!runtime) {
       return
     }
     let cancelled = false
+    void listBackupRuns().then((items) => {
+      if (!cancelled) setBackupRuns(items)
+    }).catch(() => undefined)
     void listLibrary()
       .then((next) => {
         if (!cancelled) {
           setSaves(next)
-          setError(null)
+          if (!(location.state as { openedSaveError?: string } | null)?.openedSaveError) {
+            setError(null)
+          }
         }
       })
       .catch((err: unknown) => {
@@ -60,7 +84,7 @@ export function SaveLibraryPage() {
     return () => {
       cancelled = true
     }
-  }, [runtime, libraryPath, status?.consoleCount, added])
+  }, [runtime, libraryPath, status?.consoleCount, status?.backupCount, added, location.state])
 
   useEffect(() => {
     if (!runtime) {
@@ -175,6 +199,29 @@ export function SaveLibraryPage() {
       </header>
       {error ? <p className="error">{error}</p> : null}
       <section className="panel">
+        <h2>Backups and downloads</h2>
+        {backupRuns.length === 0 ? <p className="muted">Velocity backups and downloads will appear here.</p> : (
+          <ul className="pair-wait-list">
+            {backupRuns.map((run) => (
+              <li key={run.path} className={run.hasManifest ? 'is-done' : 'is-waiting'}>
+                <span>{run.hasManifest ? 'Ready' : 'Partial'}</span>
+                <details>
+                  <summary><strong>{run.stamp}</strong> · {run.saves.length} saves</summary>
+                  <ul className="pair-wait-list">
+                    {run.saves.map((save) => (
+                      <li key={save.id}>
+                        <span>{save.titleName || 'Game name not found'}</span>
+                        <span>{save.titleId || save.title} · {save.owner} · {formatSize(save.size)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <section className="panel">
         <h2>Library folder</h2>
         <p className="path">
           {libraryPath ? (
@@ -257,6 +304,9 @@ export function SaveLibraryPage() {
         <div className="save-grid">
           {games.map((game) => {
             const count = game.saves.length
+            const furthest = game.saves
+              .filter((save) => save.progressPercent != null)
+              .sort((left, right) => (right.progressPercent ?? -1) - (left.progressPercent ?? -1))[0]
             return (
               <button
                 className="save-card save-card-button"
@@ -286,6 +336,9 @@ export function SaveLibraryPage() {
                       .filter(Boolean)
                       .join(' · ')}
                   </p>
+                  {furthest ? (
+                    <p className="muted">furthest {furthest.progressPercent}%{furthest.progressChapter ? ` · Chapter ${furthest.progressChapter}` : ''}</p>
+                  ) : null}
                 </div>
               </button>
             )

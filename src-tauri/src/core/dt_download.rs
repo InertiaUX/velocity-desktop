@@ -265,12 +265,8 @@ fn approval_tries(preferred_hardware: u32, saved_variant: Option<u32>, firmware:
 }
 
 fn approval_reject_message(result: u32) -> String {
-    match result {
-        0x11 => "The PlayStation rejected the backup approval (0x11). The saved pairing user was not found on this console. Pair again, or save the decimal PSN account ID for this PS5 user.".into(),
-        0x16 => "The PlayStation rejected the backup approval (0x16). The approval request did not match what this console expects. Try Backup all again from the home screen.".into(),
-        0x17 => "The PlayStation rejected the backup approval (0x17). The hardware id in the approval request did not match this console.".into(),
-        other => format!("The PlayStation rejected the backup approval (0x{other:x})."),
-    }
+    let _ = result;
+    "The PlayStation rejected the backup approval, is your PS5 up to date?".into()
 }
 
 pub fn prefix_from_hex(hex: &str) -> Result<[u8; PREFIX_SIZE], String> {
@@ -827,27 +823,28 @@ pub fn list_save_choices(metadata_db: &Path) -> Result<Vec<SaveChoice>, String> 
 }
 
 fn fill_choice_names(choices: &mut [SaveChoice], db_path: Option<&Path>) {
-    let Some(db_path) = db_path else {
-        return;
-    };
-    let Ok(conn) = db::open(db_path) else {
-        return;
-    };
-    let Ok(saves) = library::list(&conn) else {
-        return;
-    };
     let mut names = HashMap::new();
-    for save in saves {
-        let Some(title_id) = save.title_id.filter(|value| sfo::looks_like_title_id(value)) else {
-            continue;
-        };
-        if !library::is_readable_name(&save.title_name)
-            || save.title_name.eq_ignore_ascii_case(&title_id)
-            || sfo::looks_like_title_id(&save.title_name)
-        {
-            continue;
+    if let Some(db_path) = db_path {
+        if let Ok(conn) = db::open(db_path) {
+            if let Ok(saves) = library::list(&conn) {
+                for save in saves {
+                    let Some(title_id) =
+                        save.title_id.filter(|value| sfo::looks_like_title_id(value))
+                    else {
+                        continue;
+                    };
+                    if !library::is_readable_name(&save.title_name)
+                        || save.title_name.eq_ignore_ascii_case(&title_id)
+                        || sfo::looks_like_title_id(&save.title_name)
+                    {
+                        continue;
+                    }
+                    names
+                        .entry(title_id.to_ascii_uppercase())
+                        .or_insert(save.title_name);
+                }
+            }
         }
-        names.entry(title_id.to_ascii_uppercase()).or_insert(save.title_name);
     }
     for choice in choices.iter_mut() {
         if choice.title_name.is_some() {
@@ -856,8 +853,13 @@ fn fill_choice_names(choices: &mut [SaveChoice], db_path: Option<&Path>) {
         let Some(title_id) = choice.title_id.as_deref() else {
             continue;
         };
-        if let Some(name) = names.get(&title_id.to_ascii_uppercase()) {
+        let key = title_id.to_ascii_uppercase();
+        if let Some(name) = names.get(&key) {
             choice.title_name = Some(name.clone());
+            continue;
+        }
+        if let Some(name) = crate::core::title_catalog::lookup_name(title_id) {
+            choice.title_name = Some(name.to_string());
         }
     }
     sort_choices(choices);

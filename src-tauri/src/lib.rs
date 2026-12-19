@@ -2,10 +2,19 @@ mod commands;
 pub mod core;
 mod error;
 
-use tauri::Manager;
+use std::sync::Mutex;
+use tauri::{Emitter, Manager};
 
 use core::CoreState;
 use core::paths::AppPaths;
+
+#[derive(Default)]
+struct OpenedFiles(Mutex<Vec<String>>);
+
+#[tauri::command]
+fn take_opened_files(state: tauri::State<'_, OpenedFiles>) -> Vec<String> {
+    std::mem::take(&mut *state.0.lock().unwrap_or_else(|error| error.into_inner()))
+}
 
 pub fn run_cli() -> bool {
     #[cfg(target_os = "linux")]
@@ -22,20 +31,40 @@ pub fn run_cli() -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let paths = args.into_iter().skip(1).collect::<Vec<_>>();
+            if !paths.is_empty() {
+                let state = app.state::<OpenedFiles>();
+                state.0.lock().unwrap_or_else(|error| error.into_inner()).extend(paths.clone());
+                let _ = app.emit("velocity-open-files", paths);
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_focus();
+            }
+        }))
+        .manage(OpenedFiles::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            let startup_paths = std::env::args().skip(1).filter(|arg| !arg.starts_with('-')).collect::<Vec<_>>();
+            app.state::<OpenedFiles>()
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .extend(startup_paths);
             let paths = AppPaths::from_app(app.handle())?;
             let state = CoreState::open(paths)?;
             app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            take_opened_files,
             commands::core_status,
             commands::get_settings,
             commands::update_settings,
+            commands::report_client_error,
             commands::list_activity,
             commands::list_library,
             commands::import_library_save,
@@ -98,6 +127,23 @@ pub fn run() {
             commands::install_module_folder,
             commands::uninstall_module
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Velocity Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building Velocity Desktop")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = event {
+                let paths = urls.into_iter()
+                    .filter_map(|url| url.to_file_path().ok())
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                if !paths.is_empty() {
+                    app.state::<OpenedFiles>()
+                        .0
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .extend(paths.clone());
+                    let _ = app.emit("velocity-open-files", paths);
+                }
+            }
+        });
 }

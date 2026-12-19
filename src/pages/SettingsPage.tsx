@@ -415,6 +415,31 @@ export function SettingsPage() {
       <section className="panel">
         <h2>Issues</h2>
         <p className="muted">
+          When a save job fails or the app hits an uncaught error, Velocity can
+          receive the app version, operating system, operation, and a broad
+          error category. Save contents, names, local paths, account IDs,
+          messages, and stack traces are not sent.
+        </p>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={status?.settings.reportErrors !== false}
+            disabled={!runtime || busy !== null || !status}
+            onChange={(event) => {
+              if (!status) {
+                return
+              }
+              void saveSettings({
+                ...status.settings,
+                reportErrors: event.target.checked,
+              }).catch((err: unknown) => {
+                setError(err instanceof Error ? err.message : String(err))
+              })
+            }}
+          />
+          Automatically send diagnostic reports to Velocity
+        </label>
+        <p className="muted">
           Send a problem to the Velocity Desktop GitHub repository. The version
           is included so it is easier to tell what you were running.
         </p>

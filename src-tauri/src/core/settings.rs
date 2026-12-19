@@ -13,6 +13,7 @@ const PAIRING_KEY_HELPER: &str = "pairing_key_helper";
 const PAIRING_API_URL: &str = "pairing_api_url";
 const PAIRING_API_TOKEN: &str = "pairing_api_token";
 const AUTO_UPDATE: &str = "auto_update";
+const REPORT_ERRORS: &str = "report_errors";
 const PAIRING_HOST_NAME: &str = "pairing_host_name";
 const PAYLOAD_PATH: &str = "payload_path";
 pub const DEFAULT_PAIRING_API_URL: &str = "https://api.vty.dev";
@@ -33,6 +34,9 @@ pub struct DesktopSettings {
     /// Missing storage means auto-update stays on.
     #[serde(default)]
     pub auto_update: Option<bool>,
+    /// Error reports contain only fixed diagnostic categories and can be disabled locally.
+    #[serde(default)]
+    pub report_errors: Option<bool>,
     /// Name this computer shows during Data Transfer search.
     /// When omitted, a settings save leaves the stored name alone.
     #[serde(default)]
@@ -55,6 +59,7 @@ pub fn load(conn: &Connection) -> Result<DesktopSettings, CoreError> {
                 .unwrap_or_else(|| DEFAULT_PAIRING_API_URL.into()),
         ),
         auto_update: Some(auto_update_enabled(conn)?),
+        report_errors: Some(error_reports_enabled(conn)?),
         pairing_host_name: Some(pairing_host_name(conn)?),
         payload_path: get(conn, PAYLOAD_PATH)?,
     })
@@ -78,6 +83,10 @@ pub fn clean_host_name(input: &str) -> Result<String, CoreError> {
 
 pub fn auto_update_enabled(conn: &Connection) -> Result<bool, CoreError> {
     Ok(get(conn, AUTO_UPDATE)?.as_deref() != Some("0"))
+}
+
+pub fn error_reports_enabled(conn: &Connection) -> Result<bool, CoreError> {
+    Ok(get(conn, REPORT_ERRORS)?.as_deref() != Some("0"))
 }
 
 pub fn pairing_api_url(conn: &Connection) -> Result<String, CoreError> {
@@ -175,6 +184,10 @@ pub fn update(conn: &Connection, incoming: DesktopSettings) -> Result<DesktopSet
 
     if let Some(enabled) = incoming.auto_update {
         set(conn, AUTO_UPDATE, if enabled { "1" } else { "0" })?;
+    }
+
+    if let Some(enabled) = incoming.report_errors {
+        set(conn, REPORT_ERRORS, if enabled { "1" } else { "0" })?;
     }
 
     if let Some(value) = incoming.pairing_host_name.as_deref() {

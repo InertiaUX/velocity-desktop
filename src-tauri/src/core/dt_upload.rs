@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
+use rusqlite::Connection;
 
 use super::dt_download::{EntryManifest, GFP5_HEADER_SIZE, RootManifest, build_gfp5};
 use super::dt_session::{protocol_version_for_firmware, COMMAND_PORT, DATA_PORT};
@@ -51,6 +53,7 @@ pub struct UploadTarget {
     pub firmware: String,
     pub backup_dir: PathBuf,
     pub host_name: String,
+    pub selected_entry_ids: Vec<u32>,
 }
 
 pub trait UploadProgress: Send {
@@ -174,7 +177,7 @@ pub fn serve_upload(
     stop: Arc<AtomicBool>,
     progress: &mut dyn UploadProgress,
 ) -> Result<(), String> {
-    let catalogue = Arc::new(load_catalogue(&target.backup_dir)?);
+    let catalogue = Arc::new(load_catalogue(&target.backup_dir, &target.selected_entry_ids)?);
     let total = catalogue.entries.len();
     progress.phase("Open Data Transfer on the PS5 and select Velocity. Keep this window open.");
     let _ = sockets.command.set_nonblocking(true);
@@ -423,19 +426,27 @@ fn send_entry(channel: &mut SourceChannel, entry: &UploadEntry, stop: &AtomicBoo
     Ok(())
 }
 
-fn load_catalogue(dir: &Path) -> Result<UploadCatalogue, String> {
+fn load_catalogue(dir: &Path, selected_entry_ids: &[u32]) -> Result<UploadCatalogue, String> {
     let root_path = dir.join("manifest.json");
     let root_bytes = std::fs::read(&root_path).map_err(|_| {
         "This backup is incomplete (missing manifest.json). Use a finished Ready backup, or run Backup again and let it finish before uploading.".to_string()
     })?;
     let root: RootManifest = serde_json::from_slice(&root_bytes)
         .map_err(|_| "That backup manifest could not be read. Run Backup again and let it finish.".to_string())?;
-    let metadata = std::fs::read(dir.join("metadata.db")).map_err(|_| {
+    let metadata_path = dir.join("metadata.db");
+    let mut selected = std::collections::HashSet::new();
+    selected.extend(selected_entry_ids.iter().copied());
+    if selected.is_empty() {
+        return Err("Choose at least one save to upload.".into());
+    }
+    let mut metadata = std::fs::read(&metadata_path).map_err(|_| {
         "This backup is incomplete (missing metadata.db save catalogue). Use a finished Ready backup, or run Backup again and let it finish before uploading.".to_string()
     })?;
     let root_dir = dir.canonicalize().map_err(|err| err.to_string())?;
     let mut entries = Vec::new();
+    let manifest_entry_count = root.entry_ids.len();
     for entry_id in root.entry_ids {
+        if !selected.contains(&entry_id) { continue; }
         let entry_dir = root_dir.join(entry_id.to_string());
         let manifest: EntryManifest = serde_json::from_slice(
             &std::fs::read(entry_dir.join("manifest.json")).map_err(|_| {
@@ -478,6 +489,31 @@ fn load_catalogue(dir: &Path) -> Result<UploadCatalogue, String> {
     }
     if entries.is_empty() {
         return Err("That backup does not contain any saves.".into());
+    }
+    if entries.len() != selected.len() {
+        return Err("One or more selected saves are missing from this backup.".into());
+    }
+    let keep_ids = entries.iter().map(|entry| entry.id).collect::<Vec<_>>();
+    if keep_ids.len() != manifest_entry_count {
+        let temp = std::env::temp_dir().join(format!(
+            "velocity-upload-catalog-{}-{}.db",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::copy(&metadata_path, &temp).map_err(|err| err.to_string())?;
+        let keep = keep_ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let filtered = (|| -> Result<Vec<u8>, String> {
+            let conn = Connection::open(&temp).map_err(|err| err.to_string())?;
+            conn.execute(
+                &format!("DELETE FROM dir_entry_info_tbl WHERE target_type = 3 AND id NOT IN ({keep})"),
+                [],
+            )
+            .map_err(|err| err.to_string())?;
+            drop(conn);
+            std::fs::read(&temp).map_err(|err| err.to_string())
+        })();
+        let _ = std::fs::remove_file(&temp);
+        metadata = filtered?;
     }
     Ok(UploadCatalogue { metadata, entries })
 }
@@ -794,7 +830,7 @@ mod tests {
             entries: vec![manifest],
         };
         std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&root).unwrap()).unwrap();
-        let loaded = load_catalogue(&dir).expect("catalogue");
+        let loaded = load_catalogue(&dir, &[7]).expect("catalogue");
         assert_eq!(loaded.metadata, b"catalogue");
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].files[0].size, 4);
