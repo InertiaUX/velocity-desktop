@@ -5,6 +5,13 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.2.1',
+    notes: [
+      'Re-signing a decrypted PS5 save folder works with current Velocity engines again.',
+      'Zipped saves can be chosen for re-sign and other save tasks. Velocity unpacks the zip into Save Library first.',
+    ],
+  },
+  {
     version: '0.2.0',
     notes: [
       'Desktop can send diagnostic reports for failed save jobs and uncaught app errors. You can turn this off in Settings.',
