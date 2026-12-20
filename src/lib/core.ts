@@ -56,6 +56,16 @@ export async function reportClientError(
   await invoke('report_client_error', { errorCode })
 }
 
+export interface DebugReport {
+  reportPath: string
+  logsDir: string
+  text: string
+}
+
+export async function exportDebugLog(): Promise<DebugReport> {
+  return invoke<DebugReport>('export_debug_log')
+}
+
 export async function listActivity(limit = 50): Promise<ActivityEvent[]> {
   return invoke<ActivityEvent[]>('list_activity', { limit })
 }
@@ -322,6 +332,10 @@ export async function githubShareStatus(): Promise<GithubShareStatus> {
 
 export async function cancelGithubShare(): Promise<GithubShareStatus> {
   return invoke<GithubShareStatus>('cancel_github_share')
+}
+
+export async function fetchTitleCover(titleId: string): Promise<string | null> {
+  return invoke<string | null>('fetch_title_cover', { titleId })
 }
 
 export async function listCommunitySaves(): Promise<CommunityListing[]> {

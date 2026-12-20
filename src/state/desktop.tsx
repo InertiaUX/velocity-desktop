@@ -152,9 +152,7 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
     }
   }, [runtime, refresh])
 
-  const communityEnabled = Boolean(
-    modules?.modules.some((item) => item.id === 'community'),
-  )
+  const communityEnabled = true
 
   const value = useMemo(
     () => ({

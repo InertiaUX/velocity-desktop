@@ -1,9 +1,10 @@
 import { FormEvent, useEffect, useState } from 'react'
-import { openUrl } from '@tauri-apps/plugin-opener'
+import { openPath, openUrl } from '@tauri-apps/plugin-opener'
 import { Loading } from '../components/Loading'
 import { PathLink } from '../components/PathLink'
 import {
   disconnectGithub,
+  exportDebugLog,
   getCommunityModuleSource,
   getGithubAccount,
   githubConnectStatus,
@@ -31,6 +32,7 @@ export function SettingsPage() {
   const [github, setGithub] = useState<GithubAccount | null>(null)
   const [githubCode, setGithubCode] = useState<string | null>(null)
   const [githubNote, setGithubNote] = useState<string | null>(null)
+  const [logNote, setLogNote] = useState<string | null>(null)
   const communityInstalled = Boolean(
     modules?.modules.some((item) => item.id === 'community'),
   )
@@ -440,16 +442,59 @@ export function SettingsPage() {
           Automatically send diagnostic reports to Velocity
         </label>
         <p className="muted">
-          Send a problem to the Velocity Desktop GitHub repository. The version
-          is included so it is easier to tell what you were running.
+          Send a problem to the Velocity Desktop GitHub repository. Copy the
+          debug log or attach the saved report from the logs folder so we can
+          see what happened. No keys, tokens, or save contents are included.
         </p>
-        <button
-          className="btn"
-          type="button"
-          onClick={() => void reportIssue(status?.appVersion ?? '')}
-        >
-          Report an issue
-        </button>
+        <div className="action-row">
+          <button
+            className="btn"
+            type="button"
+            onClick={() => void reportIssue(status?.appVersion ?? '')}
+          >
+            Report an issue
+          </button>
+          <button
+            className="btn"
+            type="button"
+            disabled={!runtime}
+            onClick={() => {
+              setError(null)
+              void exportDebugLog()
+                .then(async (report) => {
+                  try {
+                    await navigator.clipboard.writeText(report.text)
+                    setLogNote(
+                      'Debug log copied to clipboard and saved in the logs folder.',
+                    )
+                  } catch {
+                    setLogNote(`Debug log saved to ${report.reportPath}`)
+                  }
+                })
+                .catch((err: unknown) => {
+                  setError(err instanceof Error ? err.message : String(err))
+                })
+            }}
+          >
+            Copy debug log
+          </button>
+          <button
+            className="btn"
+            type="button"
+            disabled={!runtime}
+            onClick={() => {
+              setError(null)
+              void exportDebugLog()
+                .then((report) => openPath(report.logsDir))
+                .catch((err: unknown) => {
+                  setError(err instanceof Error ? err.message : String(err))
+                })
+            }}
+          >
+            Open logs folder
+          </button>
+        </div>
+        {logNote && <p className="muted">{logNote}</p>}
       </section>
       <section className="panel">
         <h2>Credits</h2>

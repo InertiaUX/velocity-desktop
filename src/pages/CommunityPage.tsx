@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Navigate } from 'react-router'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -6,6 +6,7 @@ import { CommunityGameModal } from '../components/CommunityGameModal'
 import { CommunityShareModal } from '../components/CommunityShareModal'
 import { EmptyState } from '../components/EmptyState'
 import { Loading } from '../components/Loading'
+import { TitleCover } from '../components/TitleCover'
 import {
   getGithubAccount,
   githubConnectStatus,
@@ -39,6 +40,8 @@ function GithubMark() {
   )
 }
 
+const PAGE_SIZE = 24
+
 function GameCover({
   titleId,
   titleName,
@@ -52,13 +55,13 @@ function GameCover({
 }) {
   const fallback = titleId ?? platform?.toUpperCase() ?? titleName
   return (
-    <div className="community-tile-cover">
-      {coverDataUrl ? (
-        <img src={coverDataUrl} alt="" />
-      ) : (
-        <span className="community-tile-fallback">{fallback}</span>
-      )}
-    </div>
+    <TitleCover
+      titleId={titleId}
+      coverDataUrl={coverDataUrl}
+      fallback={fallback}
+      className="community-tile-cover"
+      fallbackClassName="community-tile-fallback"
+    />
   )
 }
 
@@ -79,14 +82,42 @@ export function CommunityPage() {
   const [added, setAdded] = useState(0)
   const [github, setGithub] = useState<GithubAccount | null>(null)
   const [githubCode, setGithubCode] = useState<string | null>(null)
+  const [shownCount, setShownCount] = useState(PAGE_SIZE)
+  const loadMoreRef = useRef<HTMLDivElement | null>(null)
 
   const games = useMemo(() => groupCommunityByGame(saves), [saves])
   const visible = useMemo(
     () => games.filter((game) => matchesCommunityQuery(game, query)),
     [games, query],
   )
+  const shown = useMemo(() => visible.slice(0, shownCount), [visible, shownCount])
+  const hasMore = shown.length < visible.length
   const openGame = games.find((game) => game.key === selectedGame) ?? null
   const connected = Boolean(github?.connected)
+
+  useEffect(() => {
+    setShownCount(PAGE_SIZE)
+  }, [query])
+
+  useEffect(() => {
+    if (!hasMore) {
+      return
+    }
+    const el = loadMoreRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      return
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setShownCount((count) => Math.min(visible.length, count + PAGE_SIZE))
+        }
+      },
+      { rootMargin: '300px' },
+    )
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [hasMore, visible.length])
 
   const refresh = useCallback(() => {
     if (!runtime) {
@@ -358,42 +389,57 @@ export function CommunityPage() {
       ) : null}
 
       {!loading && visible.length > 0 ? (
-        <section
-          className={dropping ? 'community-gallery is-dropping' : 'community-gallery'}
-          aria-label="Community saves"
-        >
-          {visible.map((game) => {
-            const count = game.saves.length
-            return (
+        <>
+          <section
+            className={dropping ? 'community-gallery is-dropping' : 'community-gallery'}
+            aria-label="Community saves"
+          >
+            {shown.map((game) => {
+              const count = game.saves.length
+              return (
+                <button
+                  className="community-tile"
+                  key={game.key}
+                  type="button"
+                  onClick={() => setSelectedGame(game.key)}
+                >
+                  <GameCover
+                    titleId={game.titleId}
+                    titleName={game.titleName}
+                    platform={game.platform}
+                    coverDataUrl={game.coverDataUrl}
+                  />
+                  <div className="community-tile-body">
+                    <h2>{game.titleName}</h2>
+                    <p className="community-tile-meta">
+                      {[
+                        game.titleId,
+                        game.platform?.toUpperCase(),
+                        count === 1 ? '1 save' : `${count} saves`,
+                        game.downloads === 1 ? '1 download' : `${game.downloads} downloads`,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                  </div>
+                </button>
+              )
+            })}
+          </section>
+          {hasMore ? (
+            <div ref={loadMoreRef} style={{ display: 'flex', justifyContent: 'center', padding: '12px 0' }}>
               <button
-                className="community-tile"
-                key={game.key}
+                className="btn"
                 type="button"
-                onClick={() => setSelectedGame(game.key)}
+                onClick={() =>
+                  setShownCount((count) => Math.min(visible.length, count + PAGE_SIZE))
+                }
               >
-                <GameCover
-                  titleId={game.titleId}
-                  titleName={game.titleName}
-                  platform={game.platform}
-                  coverDataUrl={game.coverDataUrl}
-                />
-                <div className="community-tile-body">
-                  <h2>{game.titleName}</h2>
-                  <p className="community-tile-meta">
-                    {[
-                      game.titleId,
-                      game.platform?.toUpperCase(),
-                      count === 1 ? '1 save' : `${count} saves`,
-                      game.downloads === 1 ? '1 download' : `${game.downloads} downloads`,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </p>
-                </div>
+                Show more ({visible.length - shown.length} remaining)
               </button>
-            )
-          })}
-        </section>
+            </div>
+          ) : null}
+        </>
       ) : null}
 
       {shareOpen ? (

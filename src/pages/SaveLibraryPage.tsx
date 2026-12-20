@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { useLocation } from 'react-router'
 import { EmptyState } from '../components/EmptyState'
+import { TitleCover } from '../components/TitleCover'
 import { GameSavesModal } from '../components/GameSavesModal'
 import { Loading } from '../components/Loading'
 import { PathLink } from '../components/PathLink'
@@ -314,20 +315,22 @@ export function SaveLibraryPage() {
                 type="button"
                 onClick={() => setSelectedGame(game.key)}
               >
-                <div className="save-cover">
-                  {isUnknownGame(game) ? (
+                {isUnknownGame(game) ? (
+                  <div className="save-cover">
                     <span className="save-folder" aria-hidden="true">
                       <span className="save-folder-tab" />
                       <span className="save-folder-body" />
                     </span>
-                  ) : game.coverDataUrl ? (
-                    <img src={game.coverDataUrl} alt="" />
-                  ) : (
-                    <span className="save-cover-fallback">
-                      {game.titleId ?? game.platform?.toUpperCase() ?? 'Game'}
-                    </span>
-                  )}
-                </div>
+                  </div>
+                ) : (
+                  <TitleCover
+                    titleId={game.titleId}
+                    coverDataUrl={game.coverDataUrl}
+                    fallback={game.titleId ?? game.platform?.toUpperCase() ?? 'Game'}
+                    className="save-cover"
+                    fallbackClassName="save-cover-fallback"
+                  />
+                )}
                 <div className="save-card-body">
                   <h2>{game.titleName}</h2>
                   <p className="save-ppsa">{game.titleId ?? 'PPSA not found'}</p>

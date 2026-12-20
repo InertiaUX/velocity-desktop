@@ -3,6 +3,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { Link } from 'react-router'
 import { GameSavesModal } from './GameSavesModal'
 import { Loading } from './Loading'
+import { TitleCover } from './TitleCover'
 import {
   importLibrarySave,
   openConsoleDashboard,
@@ -223,20 +224,22 @@ export function ConsoleWork({
                   type="button"
                   onClick={() => setSelectedGame(game.key)}
                 >
-                  <div className="save-cover">
-                    {isUnknownGame(game) ? (
+                  {isUnknownGame(game) ? (
+                    <div className="save-cover">
                       <span className="save-folder" aria-hidden="true">
                         <span className="save-folder-tab" />
                         <span className="save-folder-body" />
                       </span>
-                    ) : game.coverDataUrl ? (
-                      <img src={game.coverDataUrl} alt="" />
-                    ) : (
-                      <span className="save-cover-fallback">
-                        {game.titleId ?? game.platform?.toUpperCase() ?? 'Game'}
-                      </span>
-                    )}
-                  </div>
+                    </div>
+                  ) : (
+                    <TitleCover
+                      titleId={game.titleId}
+                      coverDataUrl={game.coverDataUrl}
+                      fallback={game.titleId ?? game.platform?.toUpperCase() ?? 'Game'}
+                      className="save-cover"
+                      fallbackClassName="save-cover-fallback"
+                    />
+                  )}
                   <div className="save-card-body">
                     <h2>{game.titleName}</h2>
                     <p className="save-ppsa">{game.titleId ?? 'PPSA not found'}</p>

@@ -114,7 +114,7 @@ export function OverviewPage() {
         <p className="muted">
           Saved consoles on this computer, plus saves found in the library
           folder.{communityEnabled
-            ? ' Community is an experimental module for shared PlayStation saves.'
+            ? ' Community lets you browse and share PlayStation saves.'
             : ''}{' '}
           Open a console for saves, jobs, and payload status. Download and
           upload saves from Data Transfer.

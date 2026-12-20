@@ -62,7 +62,20 @@ pub fn report_client_error(state: State<'_, CoreState>, error_code: String) {
         "unhandled_promise" => "unhandled_promise",
         _ => return,
     };
+    crate::core::debug_log::error("frontend", code);
     issue_reports::report_client_error(&state.paths.db_path, code);
+}
+
+#[tauri::command]
+pub fn export_debug_log(
+    state: State<'_, CoreState>,
+) -> Result<crate::core::debug_log::DebugReport, String> {
+    let conn = state.db.lock().map_err(|_| CoreError::Lock.to_string())?;
+    crate::core::debug_log::build_debug_report(
+        &state.paths.data_dir,
+        Some(&conn),
+        env!("CARGO_PKG_VERSION"),
+    )
 }
 
 #[tauri::command]
@@ -720,6 +733,19 @@ pub fn github_share_status(state: State<'_, CoreState>) -> Result<GithubShareSta
 pub fn cancel_github_share(state: State<'_, CoreState>) -> Result<GithubShareStatus, String> {
     require_community(&state)?;
     state.github_share.cancel().map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn fetch_title_cover(
+    state: State<'_, CoreState>,
+    title_id: String,
+) -> Result<Option<String>, String> {
+    let data_dir = state.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::core::title_catalog::fetch_cover_data_url(&data_dir, &title_id)
+    })
+    .await
+    .map_err(|_| "Cover lookup stopped unexpectedly.".to_string())
 }
 
 #[tauri::command]

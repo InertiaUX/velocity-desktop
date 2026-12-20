@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { TitleCover } from './TitleCover'
 import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener'
 import { PathLink } from './PathLink'
 import {
@@ -77,11 +78,14 @@ export function CommunityGameModal({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="modal-download-head">
-          {game.coverDataUrl ? (
-            <div className="save-cover community-inspect-cover">
-              <img src={game.coverDataUrl} alt="" />
-            </div>
-          ) : null}
+          <TitleCover
+            titleId={game.titleId}
+            coverDataUrl={game.coverDataUrl}
+            fallback={game.titleId ?? game.platform?.toUpperCase() ?? game.titleName}
+            className="save-cover community-inspect-cover"
+            fallbackClassName="save-cover-fallback"
+            eager
+          />
           <h2 id="community-game-title">{game.titleName}</h2>
           <p className="save-ppsa">{game.titleId ?? 'PPSA not found'}</p>
           <p className="muted">

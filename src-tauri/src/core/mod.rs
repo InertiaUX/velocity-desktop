@@ -8,6 +8,7 @@ pub mod issue_reports;
 pub mod console_desk;
 pub mod consoles;
 pub mod db;
+pub mod debug_log;
 pub mod discover;
 pub mod dt_download;
 pub mod dt_session;
@@ -53,6 +54,16 @@ pub struct CoreState {
 impl CoreState {
     pub fn open(paths: AppPaths) -> Result<Self, CoreError> {
         paths.ensure()?;
+        debug_log::init(&paths.data_dir);
+        debug_log::info(
+            "core",
+            &format!(
+                "started version={} os={} arch={}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        );
         modules::ensure_folder(&paths.modules_dir)?;
         let conn = db::open(&paths.db_path)?;
         db::migrate(&conn)?;

@@ -5,6 +5,15 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.2.5',
+    notes: [
+      'Full backup restores now strip non-save entries (apps, captures, and unbacked-up saves) from the catalogue before sending it to the PS5, fixing "Save 2 is absent from this backup" errors.',
+      'Save filename normalization now strips _encrypted, _decrypted, and _resigned suffixes in addition to hyphenated ones.',
+      'Added Copy debug log and Open logs folder in Settings -> Issues, along with richer Data Transfer restore traces (including bytes sent and disconnect reasons) so bug reports include what we need to diagnose issues.',
+      'Community is now built into the base release, with lazy-loaded game covers from ProsperoPatches/OrbisPatches, regional alias lookup, and a GitHub fallback.',
+    ],
+  },
+  {
     version: '0.2.4',
     notes: [
       'Data Transfer uploads wait up to 30 seconds for the PS5 to drain each chunk (while still responding to Cancel right away), fixing Windows 10060 write timeouts on slower or Wi-Fi links.',

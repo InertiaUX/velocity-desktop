@@ -192,7 +192,7 @@ impl UploadState {
             ));
         }
         if self.pending != 0 {
-            return Err("The session closed during a save upload. Check the PS5 before retrying.".into());
+            return Err("The PS5 ended Data Transfer while it was still receiving the save. Note the error code the PS5 shows, then check that the save is encrypted for this console's account before retrying.".into());
         }
         if self.sent.is_empty() {
             return Err("The session closed before any saves were sent. Check Data Transfer on the PS5.".into());
@@ -329,13 +329,15 @@ pub fn serve_upload(
         link_local: sockets.link_local,
         trace: Mutex::new(File::create(trace_path()).ok()),
     });
-    context.trace(&format!(
+    let start_summary = format!(
         "session start ps5={} bind={} firmware={} version={version} ipv6_data={} entries={total}",
         target.ps5_ip,
         target.bind_ip,
         target.firmware,
         sockets.link_local.map(|bytes| Ipv6Addr::from(bytes).to_string()).unwrap_or_else(|| "none".into()),
-    ));
+    );
+    context.trace(&start_summary);
+    super::debug_log::info("dt_upload", &start_summary);
     let deadline = Instant::now() + SERVE_WAIT;
     let mut state = UploadState::default();
 
@@ -364,13 +366,19 @@ pub fn serve_upload(
         }
         thread::sleep(Duration::from_millis(40));
     }
-    context.trace(&format!(
+    let end_summary = format!(
         "session end sent={} pending={} finished={} failure={:?}",
         state.sent.len(),
         state.pending,
         state.finished,
         state.failure,
-    ));
+    );
+    context.trace(&end_summary);
+    if state.failure.is_some() || state.pending != 0 || state.sent.is_empty() {
+        super::debug_log::warn("dt_upload", &end_summary);
+    } else {
+        super::debug_log::info("dt_upload", &end_summary);
+    }
     let cancelled = stop.swap(true, Ordering::SeqCst);
     while let Ok(note) = rx.try_recv() {
         state.observe(note, total, progress);
@@ -556,15 +564,30 @@ fn handle_connection(
                     return Ok(());
                 };
                 let _ = tx.send(UploadNote::Sending(entry_id));
+                let total_bytes: u64 = entry.files.iter().map(|file| file.size).sum();
+                context.trace(&format!(
+                    "{side}: sending entry {entry_id} files={} bytes={total_bytes}",
+                    entry.files.len()
+                ));
+                let mut sent_bytes = 0u64;
+                let started = Instant::now();
                 let result = channel
                     .respond(cmd, sub, 0, &[], &stop)
-                    .and_then(|_| send_entry(&mut channel, entry, &stop));
+                    .and_then(|_| send_entry(&mut channel, entry, &stop, &mut sent_bytes));
                 if let Err(err) = result {
+                    context.trace(&format!(
+                        "{side}: entry {entry_id} stopped after {sent_bytes}/{total_bytes} bytes in {} ms: {err}",
+                        started.elapsed().as_millis()
+                    ));
                     let _ = tx.send(UploadNote::Failed(format!(
                         "Could not send save {entry_id}. {err}"
                     )));
                     return Ok(());
                 }
+                context.trace(&format!(
+                    "{side}: entry {entry_id} sent {sent_bytes} bytes in {} ms",
+                    started.elapsed().as_millis()
+                ));
                 let _ = tx.send(UploadNote::Sent(entry_id));
             }
             Step::Finish => {
@@ -648,7 +671,8 @@ fn describe_request(cmd: u8, body: &[u8]) -> String {
             read_u32(body, 76).unwrap_or_default(),
             read_u32(body, 84).unwrap_or_default(),
         ),
-        CMD_TRANSFER | CMD_SETTING | CMD_USER_VALUE | CMD_SESSION | CMD_PREPARE => {
+        CMD_TRANSFER | CMD_SETTING | CMD_USER_VALUE | CMD_SESSION | CMD_PREPARE | CMD_STEP
+        | CMD_DISCONNECT => {
             let words: Vec<String> = body
                 .chunks(4)
                 .take(6)
@@ -761,7 +785,12 @@ fn peer_is_console(ip: IpAddr, ps5_ip: Ipv4Addr) -> bool {
     }
 }
 
-fn send_entry(channel: &mut SourceChannel, entry: &UploadEntry, stop: &AtomicBool) -> Result<(), String> {
+fn send_entry(
+    channel: &mut SourceChannel,
+    entry: &UploadEntry,
+    stop: &AtomicBool,
+    sent_bytes: &mut u64,
+) -> Result<(), String> {
     for file in &entry.files {
         channel.send_bytes(&file.header, stop)?;
         let mut input = File::open(&file.path).map_err(|err| err.to_string())?;
@@ -777,6 +806,7 @@ fn send_entry(channel: &mut SourceChannel, entry: &UploadEntry, stop: &AtomicBoo
                 .map_err(|err| format!("Could not read a backup file. {err}"))?;
             channel.send_bytes(&buf[..want], stop)?;
             remaining -= want as u64;
+            *sent_bytes += want as u64;
         }
     }
     channel.send_bytes(&entry.final_header, stop)?;
@@ -1017,6 +1047,9 @@ fn console_save_name(raw: &str, is_ps5: bool) -> String {
         "-decrypted",
         "-encrypted",
         "-resigned",
+        "_decrypted",
+        "_encrypted",
+        "_resigned",
         ".bin",
         ".sav",
         ".img",
@@ -1057,7 +1090,6 @@ fn load_catalogue(dir: &Path, selected_entry_ids: &[u32]) -> Result<UploadCatalo
     })?;
     let root_dir = dir.canonicalize().map_err(|err| err.to_string())?;
     let mut entries = Vec::new();
-    let manifest_entry_count = root.entry_ids.len();
     for entry_id in root.entry_ids {
         if !selected.contains(&entry_id) { continue; }
         let entry_dir = root_dir.join(entry_id.to_string());
@@ -1106,28 +1138,40 @@ fn load_catalogue(dir: &Path, selected_entry_ids: &[u32]) -> Result<UploadCatalo
     if entries.len() != selected.len() {
         return Err("One or more selected saves are missing from this backup.".into());
     }
+    // The console lists every entry it can send (apps, captures, settings, saves), but a
+    // backup only holds the save folders. The PS5 asks for each listed entry, so any entry
+    // we can't serve has to leave the catalogue.
     let keep_ids = entries.iter().map(|entry| entry.id).collect::<Vec<_>>();
-    if keep_ids.len() != manifest_entry_count {
-        let temp = std::env::temp_dir().join(format!(
-            "velocity-upload-catalog-{}-{}.db",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
-        ));
-        std::fs::copy(&metadata_path, &temp).map_err(|err| err.to_string())?;
-        let keep = keep_ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-        let filtered = (|| -> Result<Vec<u8>, String> {
-            let conn = Connection::open(&temp).map_err(|err| err.to_string())?;
-            conn.execute(
-                &format!("DELETE FROM dir_entry_info_tbl WHERE target_type = 3 AND id NOT IN ({keep})"),
-                [],
-            )
-            .map_err(|err| err.to_string())?;
-            drop(conn);
-            std::fs::read(&temp).map_err(|err| err.to_string())
-        })();
-        let _ = std::fs::remove_file(&temp);
-        metadata = filtered?;
-    }
+    let temp = std::env::temp_dir().join(format!(
+        "velocity-upload-catalog-{}-{}.db",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    std::fs::copy(&metadata_path, &temp).map_err(|err| err.to_string())?;
+    let keep = keep_ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let filtered = (|| -> Result<Vec<u8>, String> {
+        let conn = Connection::open(&temp).map_err(|err| err.to_string())?;
+        conn.execute(&format!("DELETE FROM dir_entry_info_tbl WHERE id NOT IN ({keep})"), [])
+            .map_err(|_| "That backup's save catalogue could not be read. Run Backup again and let it finish.".to_string())?;
+        for table in ["app_info_tbl", "app_service_ac_tbl", "app_service_fgc_tbl", "capture_info_tbl"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|count| count > 0)
+                .map_err(|err| err.to_string())?;
+            if exists {
+                conn.execute(&format!("DELETE FROM {table}"), [])
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        drop(conn);
+        std::fs::read(&temp).map_err(|err| err.to_string())
+    })();
+    let _ = std::fs::remove_file(&temp);
+    metadata = filtered?;
     let logins = Connection::open_with_flags(&metadata_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map(|conn| read_logins(&conn))
         .unwrap_or_default();
@@ -1658,6 +1702,10 @@ mod tests {
             "sdimg_SAVEDATASARC0000"
         );
         assert_eq!(
+            console_save_name("sdimg_SAVEDATASARC0000_encrypted (1)", true),
+            "sdimg_SAVEDATASARC0000"
+        );
+        assert_eq!(
             console_save_name("SAVEDATASARC0000.bin", false),
             "SAVEDATASARC0000.bin"
         );
@@ -1681,7 +1729,17 @@ mod tests {
         let entry = dir.join("7");
         std::fs::create_dir_all(&entry).unwrap();
         std::fs::write(entry.join("file.bin"), b"SAVE").unwrap();
-        std::fs::write(dir.join("metadata.db"), b"catalogue").unwrap();
+        let conn = Connection::open(dir.join("metadata.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dir_entry_info_tbl (id INTEGER NOT NULL, path TEXT NOT NULL, partition INTEGER NOT NULL, target_type INTEGER NOT NULL, target_subtype INTEGER NOT NULL, title_id TEXT, content_id TEXT, actual_size INTEGER NOT NULL, transfer_size INTEGER NOT NULL, required_size INTEGER NOT NULL, required_zone_size INTEGER NOT NULL, PRIMARY KEY(id));
+             CREATE TABLE app_info_tbl (title_id TEXT NOT NULL, title_name TEXT NOT NULL);
+             INSERT INTO dir_entry_info_tbl VALUES (2, '/user/app/PPSA01547/', 1, 1, 0, 'PPSA01547', '', 10, 10, 10, 0);
+             INSERT INTO dir_entry_info_tbl VALUES (7, '/user/home/1b5d9f43/savedata_prospero/PPSA01547/', 1, 3, 0, '', '', 4, 4, 4, 0);
+             INSERT INTO dir_entry_info_tbl VALUES (9, '/user/home/1b5d9f43/savedata_prospero/PPSA00001/', 1, 3, 0, '', '', 4, 4, 4, 0);
+             INSERT INTO app_info_tbl VALUES ('PPSA01547', 'Game');",
+        )
+        .unwrap();
+        drop(conn);
         let header = build_gfp5(7, 4, "saves/file.bin", false).unwrap();
         let final_header = build_gfp5(7, 0, "", true).unwrap();
         let manifest = EntryManifest {
@@ -1708,9 +1766,22 @@ mod tests {
         };
         std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&root).unwrap()).unwrap();
         let loaded = load_catalogue(&dir, &[7]).expect("catalogue");
-        assert_eq!(loaded.metadata, b"catalogue");
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].files[0].size, 4);
+        let out = dir.join("out.db");
+        std::fs::write(&out, &loaded.metadata).unwrap();
+        let conn = Connection::open(&out).unwrap();
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM dir_entry_info_tbl ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(ids, vec![7], "apps and saves missing from the backup must not be offered");
+        let apps: i64 = conn.query_row("SELECT COUNT(*) FROM app_info_tbl", [], |row| row.get(0)).unwrap();
+        assert_eq!(apps, 0);
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

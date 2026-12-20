@@ -285,6 +285,7 @@ fn finish(db_path: &Path, id: i64, outcome: Result<FinishedJob, String>, stop: &
             );
         }
         Err(message) => {
+            super::debug_log::error("save_jobs", &format!("job {id} failed: {message}"));
             super::issue_reports::report_save_job_failure(db_path, id, &message);
             let _ = conn.execute(
                 "UPDATE save_jobs SET state = 'failed', phase = ?1, error = ?1 WHERE id = ?2 AND state = 'running'",

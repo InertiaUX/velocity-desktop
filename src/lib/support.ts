@@ -8,6 +8,7 @@ export function issueUrl(version: string): string {
   const body = [
     'What happened:',
     '',
+    'Debug log (use Settings -> Issues -> Copy debug log, or attach velocity-debug-report.txt):',
     '',
     '---',
     `Velocity Desktop ${version || 'unknown'}`,
