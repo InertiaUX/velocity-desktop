@@ -1143,6 +1143,49 @@ struct SourceChannel {
     primed: bool,
 }
 
+fn write_all_until(
+    writer: &mut impl Write,
+    mut bytes: &[u8],
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), String> {
+    while !bytes.is_empty() {
+        if stop.load(Ordering::SeqCst) {
+            return Err("Restore cancelled.".into());
+        }
+        match writer.write(bytes) {
+            Ok(0) => {
+                return Err(
+                    "Velocity could not send a Data Transfer record. Connection closed.".into(),
+                );
+            }
+            Ok(n) => bytes = &bytes[n..],
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if stop.load(Ordering::SeqCst) {
+                    return Err("Restore cancelled.".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Velocity could not send a Data Transfer record. {err}"
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Velocity could not send a Data Transfer record. {err}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl SourceChannel {
     fn accept(
         mut stream: TcpStream,
@@ -1190,9 +1233,12 @@ impl SourceChannel {
         }
         let wire = encode_send_record(&self.keys, self.send_seq, plaintext);
         self.send_seq = self.send_seq.wrapping_add(1);
-        self.stream
-            .write_all(&wire)
-            .map_err(|err| format!("Velocity could not send a Data Transfer record. {err}"))
+        write_all_until(
+            &mut self.stream,
+            &wire,
+            stop,
+            Instant::now() + Duration::from_secs(30),
+        )
     }
 
     fn send_bytes(&mut self, bytes: &[u8], stop: &AtomicBool) -> Result<(), String> {

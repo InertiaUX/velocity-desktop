@@ -5,6 +5,12 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.2.4',
+    notes: [
+      'Data Transfer uploads wait up to 30 seconds for the PS5 to drain each chunk (while still responding to Cancel right away), fixing Windows 10060 write timeouts on slower or Wi-Fi links.',
+    ],
+  },
+  {
     version: '0.2.3',
     notes: [
       'Windows uploads over IPv6 find the PS5 link-local route again, so Data Transfer no longer stops with "no IPv6 link-local address" on Windows.',
