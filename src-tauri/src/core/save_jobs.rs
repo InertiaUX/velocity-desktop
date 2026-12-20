@@ -1340,7 +1340,9 @@ fn poll_api(
             return Err("cancelled".into());
         }
         if Instant::now() >= deadline {
-            return Err("Velocity did not finish the job yet. Try again in a little while.".into());
+            // Nobody reads this job once we stop waiting, so free its place in the shared queue.
+            let _ = cancel_api(client, base, job_id, read_token);
+            return Err("Velocity did not finish the job yet. The queue is busy, so try again in a little while.".into());
         }
         let reply = client
             .get(format!("{base}/v1/jobs/{job_id}/result"))

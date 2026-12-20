@@ -72,6 +72,9 @@ function folderOf(path: string): string {
   return slash > 0 ? path.slice(0, slash) : ''
 }
 
+/** Each automatic retry submits a new job to the shared queue, so stop and let the user decide. */
+const MAX_AUTO_RETRIES = 2
+
 const ACTIONS = [
   { id: 'inspect', label: 'Inspect' },
   { id: 'validate', label: 'Validate' },
@@ -277,6 +280,7 @@ export function GameSavesModal({ game, runtime, initialSaves, initialAction, onC
       for (let i = 0; i < chosen.length; i += 1) {
         const save = chosen[i]
         let finished: SaveJob | null = null
+        let autoRetries = 0
         while (alive.current) {
           if (chosen.length > 1) {
             setBatch({ index: i + 1, total: chosen.length, name: save.saveName, completed: i })
@@ -309,6 +313,11 @@ export function GameSavesModal({ game, runtime, initialSaves, initialAction, onC
               break
             }
             const reason = result.error || 'Velocity could not take the save.'
+            if (autoRetries >= MAX_AUTO_RETRIES) {
+              setError(reason)
+              return
+            }
+            autoRetries += 1
             const decision = await waitForRetry(save.saveName, reason)
             if (decision === 'stop' || !alive.current) {
               setError(reason)
@@ -317,6 +326,11 @@ export function GameSavesModal({ game, runtime, initialSaves, initialAction, onC
             setError(null)
           } catch (err) {
             const reason = err instanceof Error ? err.message : String(err)
+            if (autoRetries >= MAX_AUTO_RETRIES) {
+              setError(reason)
+              return
+            }
+            autoRetries += 1
             const decision = await waitForRetry(save.saveName, reason)
             if (decision === 'stop' || !alive.current) {
               setError(reason)

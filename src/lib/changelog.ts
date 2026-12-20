@@ -5,6 +5,13 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.2.6',
+    notes: [
+      'When a save job gives up waiting for the queue, Velocity now cancels it instead of leaving it queued, so abandoned jobs no longer slow down everyone else.',
+      'Quick Tasks retries a failed save automatically up to 2 times, then stops and shows the error so you can decide what to do.',
+    ],
+  },
+  {
     version: '0.2.5',
     notes: [
       'Full backup restores now strip non-save entries (apps, captures, and unbacked-up saves) from the catalogue before sending it to the PS5, fixing "Save 2 is absent from this backup" errors.',
